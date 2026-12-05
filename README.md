@@ -240,11 +240,5 @@ ruff check . && black --check .
 Release images are built, Trivy-scanned, and cosign-signed (keyless, via GitHub's OIDC) on every
 `v*` tag push — see `.github/workflows/publish-image.yml`.
 
-### Secrets hygiene
-
-`.gitignore` excludes `.env`. If a real credential is ever committed anyway: rotating the credential
-neutralizes it, but **editing the file to blank it out in a new commit is not a fix** — the diff of
-that commit shows the old value in full, in plaintext, as a removed line, so the secret stays visible
-in history either way. Untrack the file (`git rm --cached`) and, if the repo is public and young
 enough that rewriting it is low-cost, scrub the value out of every commit that ever held it (e.g.
 `git filter-repo --replace-text`) and force-push — don't rely on a cosmetic follow-up commit alone.
