@@ -1,93 +1,250 @@
-# Guardian-Secure-Code-Scanner
+# Security Pipeline Agent (AI Security Gate)
 
+A CI/CD-native agent that reviews a PR/MR's diff for security issues: it consumes your existing
+SonarQube/Trivy output, independently reasons about the diff using a versioned library of security
+skills (catching authz/business-logic/injection-via-logic issues those scanners structurally miss),
+and feeds everything into a deterministic Policy Engine that decides whether the PR/MR can merge.
 
+See `docs/PRD.md` and `docs/DESIGN.md` for the full product/design rationale, and
+`docs/IMPLEMENTATION_PLAN.md` for how the codebase maps onto the phased build-out.
 
-## Getting started
+## Status
 
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
+All phases through the plan's Phase 8 have working code, unit tests (`tests/unit`), and an
+end-to-end integration test against the canonical fixture repo (`tests/integration`).
 
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
+**Verified against real infrastructure**, not just mocked: run as an actual GitHub Actions Docker
+container action against a real private repo's real PR. Confirmed working end-to-end — correct
+diff-mode file selection against the PR's real base ref, all 12 skills firing and catching a planted
+vulnerability apiece (SQL injection, hardcoded secret, BOLA, SSRF, XSS, CORS misconfig, business-logic
+price-trust, vulnerable dependency, missing rate-limiting, TLS-disabled-by-default, root/floating-tag
+Dockerfile issues), correct severity ranking, correct policy gating in `blocking` mode, a posted PR
+comment, and a SARIF upload that degrades gracefully (rather than crashing the job) on a private repo
+without GitHub Advanced Security.
 
-## Add your files
+A few things have **not** been verified against real infrastructure, and shouldn't be treated as done
+until they are:
 
-* [Create](https://docs.gitlab.com/user/project/repository/web_editor/#create-a-file) or [upload](https://docs.gitlab.com/user/project/repository/web_editor/#upload-a-file) files
-* [Add files using the command line](https://docs.gitlab.com/topics/git/add_files/#add-files-to-a-git-repository) or push an existing Git repository with the following command:
+- **Live remediation accept → commit → re-trigger flow** (Phase 6): the write path, SHA-binding, the
+  negative credential-scope test, and the real `/spa accept` comment parsing are all verified
+  locally; the end-to-end Accept click on a real PR is not.
+- **Live image build/push/sign** (`.github/workflows/publish-image.yml`): valid YAML, never run
+  against a real `ghcr.io` registry + cosign/OIDC. Until it has, `action.yml` builds the image
+  directly from this repo's `Dockerfile` at whatever ref you reference (see Install, below) rather
+  than pulling a published tag.
+- **A real 30–50 historical-PR eval corpus** (Phase 7): `tests/eval/historical-prs/` currently ships
+  6 clearly-synthetic cases (see each file's `description`) standing in for the real corpus this
+  needs — that requires this org's actual PR history and known outcomes.
+- **Pilot repo selection and rollout** (Phase 8): picking 2–3 real pilot repos and running them
+  through shadow → advisory → blocking is an organizational decision, not something a tool can do for
+  you.
 
+### Known trade-offs from real-world testing
+
+- **The container runs as root**, not a dedicated non-root user. GitHub's `GITHUB_WORKSPACE` bind
+  mount was not reliably writable by an arbitrary non-root uid in practice (observed directly:
+  permission errors writing the SARIF/audit artifacts), and this agent genuinely needs to write
+  there, not just read. The container's own isolation (no shell/network beyond the LLM/platform APIs
+  it calls — `docs/DESIGN.md` §8) is the real security boundary, not the in-container uid.
+- **SARIF upload needs GitHub Advanced Security** to actually land on a private repo (a paid feature
+  for private repos). Without it, the upload 403s — this is now handled gracefully (a logged warning,
+  not a crashed job), but the Security tab won't populate; the PR comment and job summary still do.
+
+## Install
+
+### GitHub
+
+```yaml
+# .github/workflows/security-review.yml
+permissions:
+  contents: read
+  pull-requests: write
+  security-events: write
+
+jobs:
+  ai-security-review:
+    needs: [sonar, trivy] # however your existing scanners are named, if you have them
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 } # required: diff mode needs the PR's base commit reachable
+      - uses: actions/download-artifact@v4
+        with: { name: trivy-report, path: . }
+      - uses: <owner>/security-pipeline-agent@main
+        with:
+          trivy-report: trivy-report.json
+          anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
 ```
-cd existing_repo
-git remote add origin https://coderepo.thebetaworks.com/ftsg/guardian-secure-code-scanner.git
-git branch -M main
-git push -uf origin main
+
+Two things that aren't obvious until you hit them:
+
+- **The action's repo must be public**, or referenced via a checked-out local path. GitHub Actions
+  cannot resolve `uses: owner/repo@ref` against a *different* private repository — it 404s with
+  "repository not found," not a permissions error. If you need the source private, check it out
+  explicitly with a PAT and reference it as `uses: ./security-pipeline-agent` instead.
+- **`@main` (not `@v1`) until a real release exists.** `action.yml`'s `image: "Dockerfile"` means
+  GitHub builds the image fresh from source at whatever ref you reference — no registry needed, just
+  slower per-run. Once `.github/workflows/publish-image.yml` has actually pushed a signed tag to
+  `ghcr.io`, switch `image:` to that tag and your workflow to `@v1` for a faster, pinned, reproducible
+  run (see `docs/DESIGN.md` §9 on why a floating tag isn't the end state).
+
+See `action.yml` for every input, and its trailing comment block for the full review + remediation +
+lifecycle job trio (the remediation job needs its own, narrower `GITHUB_REMEDIATION_TOKEN` — never
+the review job's token; see `docs/DESIGN.md` §8).
+
+### GitLab
+
+```yaml
+# .gitlab-ci.yml
+ai-security-review:
+  stage: review
+  needs: [sonar, trivy]
+  image: registry.example.com/security-pipeline-agent:v1
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_DRAFT != "true"
+  script: ["spa-agent review --platform gitlab --trivy-report trivy-report.json"]
+  variables:
+    ANTHROPIC_API_KEY: $ANTHROPIC_API_KEY
+  artifacts:
+    paths: [gl-sast-report.json, spa-audit.json]
+    when: always
 ```
 
-## Integrate with your tools
+GitLab has no Docker-container-action equivalent, so there's no build-from-source shortcut here —
+you need a real image reference (built from this repo's `Dockerfile` and pushed to a registry your
+runner can pull from) before this works.
 
-* [Set up project integrations](https://coderepo.thebetaworks.com/ftsg/guardian-secure-code-scanner/-/settings/integrations)
+### Local / pre-commit
 
-## Collaborate with your team
+```bash
+pip install -e .
+export ANTHROPIC_API_KEY=sk-ant-...   # or DEEPSEEK_API_KEY
+spa-agent review --repo . --mode diff --base main
+```
 
-* [Invite team members and collaborators](https://docs.gitlab.com/user/project/members/)
-* [Create a new merge request](https://docs.gitlab.com/user/project/merge_requests/creating_merge_requests/)
-* [Automatically close issues from merge requests](https://docs.gitlab.com/user/project/issues/managing_issues/#closing-issues-automatically)
-* [Enable merge request approvals](https://docs.gitlab.com/user/project/merge_requests/approvals/)
-* [Set auto-merge](https://docs.gitlab.com/user/project/merge_requests/auto_merge/)
+Run `spa-agent review --help`, `spa-agent remediate --help`, `spa-agent lifecycle --help`, and
+`spa-agent eval --help` for the full flag reference — every flag's help text names its `.spa.yml`
+equivalent and default.
 
-## Test and Deploy
+## `.spa.yml` reference
 
-Use the built-in continuous integration in GitLab.
+Copy `templates/spa.yml` to your repo root as `.spa.yml`. Put it (and the pinned image tag you
+reference in CI) behind branch protection / CODEOWNERS requiring security-team review to change —
+a PR shouldn't be able to loosen its own gate (`docs/DESIGN.md` §8).
 
-* [Get started with GitLab CI/CD](https://docs.gitlab.com/ci/quick_start/)
-* [Analyze your code for known vulnerabilities with Static Application Security Testing (SAST)](https://docs.gitlab.com/user/application_security/sast/)
-* [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/topics/autodevops/requirements/)
-* [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/user/clusters/agent/)
-* [Set up protected environments](https://docs.gitlab.com/ci/environments/protected_environments/)
+| Field              | Default                   | Meaning                                                                                                     |
+| ------------------- | ------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `rollout_mode`      | `shadow`                  | `shadow` (runs, posts nothing, writes an audit artifact only) → `advisory` (posts, never fails the job) → `blocking` (posts and gates). Promote a repo purely by editing this field — no code changes. |
+| `fail_on`           | `high`                    | Minimum severity (`critical\|high\|medium\|low`) that can block, once `rollout_mode: blocking`.             |
+| `require_evidence`  | `false`                   | A confirmed, blocking-eligible finding must also produce a regression test or survive an independent second-pass review, or it's downgraded to non-blocking (not dropped). |
+| `max_findings`      | unset (no cap)            | Hard cap on findings reported per run, keeping the highest-severity ones; the skip count is always logged. |
+| `exceptions_path`   | `.spa-exceptions.json`    | A JSON map of `{finding_fingerprint: {approved_by, justification, expires}}`; an approved, unexpired entry suppresses blocking for that exact finding only. |
+| `review_fork_prs`   | `false`                   | A fork PR trigger still exposes this job's API keys to a job about to send that fork's content to an LLM (`docs/DESIGN.md` §8). Left unresolved by design in `docs/PRD.md` §10 — default is to refuse (routed through the same fail-open/fail-closed handling as any other internal error) until a repo opts in. |
 
-***
+Every CLI flag (`--fail-on`, `--rollout-mode`, `--require-evidence`, `--max-findings`,
+`--exceptions-path`) overrides the matching `.spa.yml` field when explicitly passed; omit the flag
+to use whatever `.spa.yml` says (or the defaults above, for a repo with no `.spa.yml` at all).
 
-# Editing this README
+### Fail-open / fail-closed
 
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
+If the agent itself errors (a missing/corrupt Sonar or Trivy report, a git failure, an LLM API
+error, or a detected fork PR with `review_fork_prs: false`), behavior depends on `rollout_mode`:
+`shadow`/`advisory` fail **open** (exit 0, with a visible warning posted via the platform adapter if
+one's configured) since there's nothing being gated on yet; `blocking` fails **closed** (exit
+non-zero) since an outage shouldn't silently let an unreviewed PR through once a repo actually
+relies on the gate.
 
-## Suggestions for a good README
+### Cost/latency guardrails
 
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
+`--max-findings`, `--timeout-seconds`, and `--max-total-tokens` each cap a different dimension of a
+run (count, wall-clock, token spend); whichever is hit first stops the LLM review pass, cancels
+whatever hadn't started yet, and logs an explicit skip count in the run's stats — never a silent
+truncation.
 
-## Name
-Choose a self-explaining name for your project.
+## Finding lifecycle (Accept / Reject / Ignore / Request-exception)
 
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
+A PR/MR comment `/spa <action> <finding_id> [justification]` drives the developer-facing lifecycle
+(`docs/PRD.md` FR11):
 
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
+- **`/spa accept <finding_id>`** — picked up by the separate, write-scoped Remediation job
+  (`spa-agent remediate`): applies the finding's SHA-bound suggested fix, or refuses and requests
+  regeneration if the branch moved since the fix was generated. On GitHub this reads the real
+  triggering comment from the Actions event payload; on GitLab it needs a small webhook-receiver of
+  your own to set `SPA_ACCEPT_FINDING_ID`/`SPA_ACCEPTING_USER` first (GitLab doesn't expose a
+  note-triggered pipeline's comment body as a predefined CI variable the way GitHub does).
+- **`/spa reject <finding_id>`** / **`/spa ignore <finding_id>`** — picked up by `spa-agent
+  lifecycle` (read-only; shares the Review job's `pull-requests: write` comment scope, never needs
+  write credentials): records the decision to `.spa-lifecycle.json` and posts an acknowledgment.
+- **`/spa exception <finding_id> <justification>`** — same as above, plus appends a *pending* entry
+  to `.spa-pending-exceptions.json` for a designated security approver to review and promote into
+  the real `exceptions_path` file; this command never grants the exception itself.
 
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
+## Full-scan baselines
 
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
+Pass `--commit-baseline` (full-scan mode only) to commit and push `.spa-baseline.json` when it
+changes. A full-scan CI job runs on a fresh checkout every time — without this, the baseline is lost
+between runs and every run re-reports pre-existing findings as new (`docs/DESIGN.md` §6 expects this
+file committed). This is a narrow, deterministic write (one tool-generated JSON fingerprint file,
+never an LLM-produced patch) — a different risk profile from the Remediation job's write path, not a
+substitute for it; it still needs a checkout with push access.
 
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
+## Authoring a skill
 
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
+Each skill is a single `skills/<name>/SKILL.md`: YAML frontmatter plus a markdown body.
 
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
+```markdown
+---
+name: my-skill
+applies_to:
+  - "**/*.py" # fnmatch glob(s) against the repo-relative path; selects which changed
+  - "**/config/**" # files trigger this skill (src/spa/skills/registry.py)
+---
 
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
+# My Skill
 
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
+## What to inspect
+## What constitutes a vulnerability
+(cite a CWE ID per finding)
+## Evidence required
+## Acceptable remediation patterns
+## Examples
+## False-positive conditions
+```
 
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
+All sections after the heading are free text injected directly into the review system prompt
+(`src/spa/triage/prompts.py`) — look at an existing skill (e.g. `skills/secrets/SKILL.md`) for the
+level of detail that keeps false positives down. No code changes are needed to add a skill; bump the
+image tag once it ships, since skills are versioned with the image, not read from the repo under
+review (`docs/DESIGN.md` §2.4).
 
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
+## Offline eval harness
 
-## License
-For open source projects, say how it is licensed.
+`spa-agent eval` runs every case in `tests/eval/historical-prs/` through the real reviewer (so it
+needs a real LLM credential) and reports precision/recall/noise/cost/latency/injection-resistance.
+It's wired into `.github/workflows/eval.yml` on a weekly schedule (and manual dispatch), not every
+commit, to control cost. Pass `--baseline`/`--save-report` to turn it into a release gate: it exits
+non-zero if precision or injection resistance regressed versus the saved baseline. Add more cases by
+dropping additional `.json` files (same shape as the existing ones) into that directory — no code
+changes needed.
 
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+## Development
+
+```bash
+pip install -e ".[dev]"
+pre-commit install
+pytest                 # unit + integration suites -- no live API calls
+ruff check . && black --check .
+```
+
+Release images are built, Trivy-scanned, and cosign-signed (keyless, via GitHub's OIDC) on every
+`v*` tag push — see `.github/workflows/publish-image.yml`.
+
+### Secrets hygiene
+
+`.gitignore` excludes `.env`. If a real credential is ever committed anyway: rotating the credential
+neutralizes it, but **editing the file to blank it out in a new commit is not a fix** — the diff of
+that commit shows the old value in full, in plaintext, as a removed line, so the secret stays visible
+in history either way. Untrack the file (`git rm --cached`) and, if the repo is public and young
+enough that rewriting it is low-cost, scrub the value out of every commit that ever held it (e.g.
+`git filter-repo --replace-text`) and force-push — don't rely on a cosmetic follow-up commit alone.
