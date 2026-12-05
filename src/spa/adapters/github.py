@@ -7,6 +7,7 @@ import os
 
 import httpx
 
+from spa.adapters.base import require_env
 from spa.context import FileDiff, RunMode
 from spa.finding import Finding, PolicyDecision
 from spa.report.comments import SUMMARY_MARKER, build_inline_comment, build_summary_comment
@@ -34,7 +35,7 @@ class GitHubAdapter:
         base_sha: str | None = None,
         client: httpx.Client | None = None,
     ):
-        self.repository = repository or os.environ["GITHUB_REPOSITORY"]
+        self.repository = repository or require_env("GITHUB_REPOSITORY")
         self.sha = sha or os.environ.get("GITHUB_SHA", "")
         self.event_name = event_name or os.environ.get("GITHUB_EVENT_NAME", "")
         env_pr_number, env_is_fork, env_base_sha = _pr_info_from_env()
@@ -83,10 +84,12 @@ class GitHubAdapter:
             page += 1
         return diffs
 
-    def post_review_comments(self, findings: list[Finding], decision: PolicyDecision) -> None:
+    def post_review_comments(
+        self, findings: list[Finding], decision: PolicyDecision, rollout_mode: str | None = None
+    ) -> None:
         if self.pr_number is None:
             return
-        summary = build_summary_comment(findings, decision)
+        summary = build_summary_comment(findings, decision, rollout_mode)
         existing = self._find_summary_comment_id()
         if existing is not None:
             self._client.patch(

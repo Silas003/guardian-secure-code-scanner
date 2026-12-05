@@ -105,10 +105,11 @@ def _add_review_parser(subparsers: argparse._SubParsersAction) -> None:
     )
     parser.add_argument(
         "--require-evidence",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         default=None,
         help="Require reproducible evidence (regression test or second-pass refute) before a "
-        "confirmed finding can block; overrides .spa.yml if set",
+        "confirmed finding can block; overrides .spa.yml in either direction if set "
+        "(--no-require-evidence forces it off even when .spa.yml sets it true)",
     )
     parser.add_argument(
         "--max-findings",
@@ -344,6 +345,37 @@ def _run_eval(args: argparse.Namespace) -> None:
     sys.exit(0)
 
 
+def _fail_open_or_closed(exc: Exception, adapter: object | None, rollout_mode: str) -> None:
+    """Fail-open/fail-closed (PRD.md §7 NFR, IMPLEMENTATION_PLAN.md Phase 8):
+    an internal error (scanner/API/timeout, a broken .spa.yml, a missing
+    platform env var) during shadow/advisory never blocks the PR -- there's
+    nothing to gate on yet in those modes -- but once a repo relies on
+    `blocking`, an outage must fail closed rather than silently letting an
+    unreviewed PR through. Always exits -- never returns."""
+    warning = f"spa-agent: internal error: {exc}"
+    print(warning, file=sys.stderr)
+    if adapter is not None:
+        # This reporting step itself must never crash the fail-open/
+        # fail-closed decision below -- it already failed once to get
+        # here; a second failure (e.g. a permission error writing the
+        # job summary) must not turn into an unhandled traceback.
+        try:
+            adapter.post_job_summary(  # type: ignore[attr-defined]
+                f"⚠️ Security Pipeline Agent could not complete this run: {exc}\n\n"
+                f"Rollout mode: `{rollout_mode}`."
+            )
+        except Exception as summary_exc:
+            print(f"spa-agent: warning: post_job_summary failed: {summary_exc}", file=sys.stderr)
+    if rollout_mode == "blocking":
+        print("spa-agent: failing closed (rollout_mode: blocking)", file=sys.stderr)
+        sys.exit(2)
+    print(
+        f"spa-agent: failing open (rollout_mode: {rollout_mode}) -- exiting 0 despite the error",
+        file=sys.stderr,
+    )
+    sys.exit(0)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="spa-agent")
     subparsers = parser.add_subparsers(dest="command")
@@ -365,27 +397,49 @@ def main() -> None:
         _run_eval(args)
         return
 
-    if args.command != "review":
-        print(
-            "spa-agent: Phase 0 bootstrap complete. Run `spa-agent review --help` to get started."
-        )
+    if args.command is None:
+        parser.print_help()
         return
 
     repo_root = Path(args.repo).resolve()
-    config = load_config(repo_root)
-    exceptions_path = (
-        Path(args.exceptions_path) if args.exceptions_path else repo_root / config.exceptions_path
+    baseline_path = (
+        Path(args.baseline_path) if args.baseline_path else repo_root / DEFAULT_BASELINE_FILENAME
     )
 
+    # config loading and adapter construction both do real I/O (a hand-
+    # edited .spa.yml, CI env vars this job assumes are set) and both now
+    # raise a plain RuntimeError on failure instead of an uncaught
+    # ValidationError/KeyError traceback -- routing them through the same
+    # try/except as run_review below means a broken config or a missing
+    # platform env var degrades the same way any other internal error does
+    # (fail open in shadow/advisory, fail closed in blocking) rather than
+    # crashing regardless of rollout_mode. Until they succeed, `rollout_mode`
+    # is unknown -- fall back to the CLI's explicit override if given, else
+    # the same safe "shadow" default an unconfigured repo gets.
     adapter = None
-    if args.platform == "github":
-        from spa.adapters.github import GitHubAdapter
+    config = None
+    rollout_mode = args.rollout_mode if args.rollout_mode is not None else "shadow"
 
-        adapter = GitHubAdapter()
-    elif args.platform == "gitlab":
-        from spa.adapters.gitlab import GitLabAdapter
+    try:
+        config = load_config(repo_root)
+        rollout_mode = args.rollout_mode if args.rollout_mode is not None else config.rollout_mode
+        exceptions_path = (
+            Path(args.exceptions_path)
+            if args.exceptions_path
+            else repo_root / config.exceptions_path
+        )
 
-        adapter = GitLabAdapter()
+        if args.platform == "github":
+            from spa.adapters.github import GitHubAdapter
+
+            adapter = GitHubAdapter()
+        elif args.platform == "gitlab":
+            from spa.adapters.gitlab import GitLabAdapter
+
+            adapter = GitLabAdapter()
+    except RuntimeError as exc:
+        _fail_open_or_closed(exc, adapter, rollout_mode)
+        return
 
     mode = args.mode
     if mode is None:
@@ -399,11 +453,6 @@ def main() -> None:
     base = args.base
     if base is None and adapter is not None:
         base = getattr(adapter, "base_sha", None)
-
-    rollout_mode = args.rollout_mode if args.rollout_mode is not None else config.rollout_mode
-    baseline_path = (
-        Path(args.baseline_path) if args.baseline_path else repo_root / DEFAULT_BASELINE_FILENAME
-    )
 
     # "Don't auto re-run the scan, let the human do that": `spa-agent
     # remediate` pushes its fix straight to the PR branch, which the
@@ -480,39 +529,10 @@ def main() -> None:
             max_total_tokens=args.max_total_tokens,
         )
     except RuntimeError as exc:
-        # Fail-open/fail-closed (PRD.md §7 NFR, IMPLEMENTATION_PLAN.md Phase 8):
-        # an internal error (scanner/API/timeout) during shadow/advisory never
-        # blocks the PR -- there's nothing to gate on yet in those modes --
-        # but once a repo relies on `blocking`, an outage must fail closed
-        # rather than silently letting an unreviewed PR through.
-        warning = f"spa-agent: internal error: {exc}"
-        print(warning, file=sys.stderr)
-        if adapter is not None:
-            # This reporting step itself must never crash the fail-open/
-            # fail-closed decision below -- it already failed once to get
-            # here; a second failure (e.g. a permission error writing the
-            # job summary) must not turn into an unhandled traceback.
-            try:
-                adapter.post_job_summary(
-                    f"⚠️ Security Pipeline Agent could not complete this run: {exc}\n\n"
-                    f"Rollout mode: `{rollout_mode}`."
-                )
-            except Exception as summary_exc:
-                print(
-                    f"spa-agent: warning: post_job_summary failed: {summary_exc}", file=sys.stderr
-                )
-        if rollout_mode == "blocking":
-            print("spa-agent: failing closed (rollout_mode: blocking)", file=sys.stderr)
-            sys.exit(2)
-        print(
-            f"spa-agent: failing open (rollout_mode: {rollout_mode}) -- exiting 0 despite "
-            "the error",
-            file=sys.stderr,
-        )
-        sys.exit(0)
+        _fail_open_or_closed(exc, adapter, rollout_mode)
 
     print()
-    print(format_report(run, repo_root))
+    print(format_report(run, repo_root, rollout_mode=rollout_mode))
 
     # Audit artifact (DESIGN.md §2.8): every run writes one. Locally this is
     # opt-in via --json-out; under a CI platform it's unconditional, since in
@@ -555,14 +575,19 @@ def main() -> None:
         # itself, not these post-run reporting calls).
         for action, label in (
             (
-                lambda: adapter.post_review_comments(run.findings, run.decision),
+                lambda: adapter.post_review_comments(run.findings, run.decision, rollout_mode),
                 "post_review_comments",
             ),
             (
                 lambda: adapter.upload_sarif(build_sarif(run.findings, scanners=scanners)),
                 "upload_sarif",
             ),
-            (lambda: adapter.post_job_summary(format_report(run, repo_root)), "post_job_summary"),
+            (
+                lambda: adapter.post_job_summary(
+                    format_report(run, repo_root, color=False, rollout_mode=rollout_mode)
+                ),
+                "post_job_summary",
+            ),
         ):
             try:
                 action()

@@ -50,6 +50,27 @@ def test_non_mapping_top_level_raises(tmp_path):
         load_config(tmp_path)
 
 
+def test_invalid_yaml_syntax_raises_a_clean_runtime_error(tmp_path):
+    (tmp_path / ".spa.yml").write_text("rollout_mode: [unclosed\n")
+
+    with pytest.raises(RuntimeError, match="invalid YAML"):
+        load_config(tmp_path)
+
+
+def test_unknown_field_in_spa_yml_raises_a_clean_runtime_error(tmp_path):
+    (tmp_path / ".spa.yml").write_text("fial_on: high\n")
+
+    with pytest.raises(RuntimeError, match="fial_on"):
+        load_config(tmp_path)
+
+
+def test_wrong_type_in_spa_yml_raises_a_clean_runtime_error(tmp_path):
+    (tmp_path / ".spa.yml").write_text("fail_on: extreme\n")
+
+    with pytest.raises(RuntimeError, match="fail_on"):
+        load_config(tmp_path)
+
+
 def test_explicit_path_overrides_repo_root_lookup(tmp_path):
     custom = tmp_path / "custom.yml"
     custom.write_text("rollout_mode: advisory\n")

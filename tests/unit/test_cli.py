@@ -127,7 +127,7 @@ class _RecordingAdapter:
     def get_run_mode(self):
         return "full"
 
-    def post_review_comments(self, findings, decision):
+    def post_review_comments(self, findings, decision, rollout_mode=None):
         type(self).calls.append("post_review_comments")
 
     def upload_sarif(self, sarif_doc):
@@ -555,6 +555,18 @@ def test_eval_subcommand_runs_harness_and_prints_report(monkeypatch, capsys):
     assert '"precision"' in out
 
 
+def test_require_evidence_flag_overrides_in_either_direction():
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers(dest="command")
+    cli_module._add_review_parser(subparsers)
+
+    assert parser.parse_args(["review"]).require_evidence is None
+    assert parser.parse_args(["review", "--require-evidence"]).require_evidence is True
+    assert parser.parse_args(["review", "--no-require-evidence"]).require_evidence is False
+
+
 def test_cli_flag_overrides_spa_yml(tmp_path, monkeypatch):
     (tmp_path / "requirements.txt").write_text("requests==2.6.0\n")
     (tmp_path / ".spa.yml").write_text("rollout_mode: blocking\nfail_on: high\n")
@@ -705,6 +717,58 @@ def test_internal_error_handler_survives_post_job_summary_itself_failing(tmp_pat
     )
 
     assert exit_code == 0  # still fails open despite the secondary failure
+
+
+def test_broken_spa_yml_fails_open_by_default_instead_of_crashing(tmp_path, monkeypatch):
+    # Before this was wired through fail-open/fail-closed, a typo'd .spa.yml
+    # was an uncaught ValidationError regardless of rollout_mode -- now it
+    # degrades like any other internal error, falling back to the same
+    # "shadow" default an unconfigured repo gets.
+    (tmp_path / "requirements.txt").write_text("requests==2.6.0\n")
+    (tmp_path / ".spa.yml").write_text("fail_on: extreme\n")
+
+    exit_code = _run_cli(
+        monkeypatch, ["review", "--repo", str(tmp_path), "--mode", "full"]
+    )
+
+    assert exit_code == 0
+
+
+def test_broken_spa_yml_fails_closed_when_blocking_is_explicit(tmp_path, monkeypatch):
+    # Config failed to load, so its own rollout_mode can't be read -- an
+    # explicit --rollout-mode flag is still honored for the fail-closed
+    # decision.
+    (tmp_path / "requirements.txt").write_text("requests==2.6.0\n")
+    (tmp_path / ".spa.yml").write_text("fail_on: extreme\n")
+
+    exit_code = _run_cli(
+        monkeypatch,
+        ["review", "--repo", str(tmp_path), "--mode", "full", "--rollout-mode", "blocking"],
+    )
+
+    assert exit_code == 2
+
+
+def test_missing_platform_env_var_fails_open_instead_of_a_bare_traceback(tmp_path, monkeypatch):
+    monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)
+    (tmp_path / "requirements.txt").write_text("requests==2.6.0\n")
+
+    exit_code = _run_cli(
+        monkeypatch,
+        [
+            "review",
+            "--repo",
+            str(tmp_path),
+            "--platform",
+            "github",
+            "--mode",
+            "full",
+            "--rollout-mode",
+            "shadow",
+        ],
+    )
+
+    assert exit_code == 0
 
 
 def test_lifecycle_subcommand_records_reject_and_acknowledges(tmp_path, monkeypatch):

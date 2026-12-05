@@ -180,6 +180,30 @@ def test_post_review_comments_posts_new_summary_when_none_exists():
     assert posted["review"]["comments"][0]["path"] == "api/db.py"
 
 
+def test_post_review_comments_passes_rollout_mode_into_the_summary():
+    posted = {}
+
+    def handler(request):
+        if request.method == "GET" and request.url.path.endswith("/comments"):
+            return httpx.Response(200, json=[])
+        if request.method == "POST" and request.url.path.endswith("/comments"):
+            posted["summary_body"] = json.loads(request.content)["body"]
+            return httpx.Response(201, json={"id": 1})
+        if request.method == "POST" and request.url.path.endswith("/reviews"):
+            return httpx.Response(200, json={})
+        raise AssertionError(f"unexpected request: {request.method} {request.url}")
+
+    adapter = _adapter(handler)
+    finding = _finding()
+    adapter.post_review_comments(
+        [finding],
+        PolicyDecision(passed=True, blocking_findings=[finding.id]),
+        rollout_mode="shadow",
+    )
+
+    assert "would block this merge" in posted["summary_body"]
+
+
 def test_post_review_comments_patches_existing_summary():
     patched = {}
 

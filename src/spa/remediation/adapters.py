@@ -6,7 +6,7 @@ from pathlib import Path
 
 import httpx
 
-from spa.adapters.base import AcceptEvent, CommitResult, Patch
+from spa.adapters.base import AcceptEvent, CommitResult, Patch, require_env
 from spa.remediation.commands import (
     command_from_github_event,
     command_from_github_review_comment_event,
@@ -40,7 +40,7 @@ class GitHubRemediationAdapter:
         client: httpx.Client | None = None,
     ):
         self.repo_root = Path(repo_root)
-        self.repository = repository or os.environ["GITHUB_REPOSITORY"]
+        self.repository = repository or require_env("GITHUB_REPOSITORY")
         self.head_sha = head_sha or os.environ.get("GITHUB_SHA", "")
         token = token or os.environ.get("GITHUB_REMEDIATION_TOKEN", "")
         self._client = client or httpx.Client(
@@ -135,7 +135,7 @@ class GitLabRemediationAdapter:
         client: httpx.Client | None = None,
     ):
         self.repo_root = Path(repo_root)
-        self.project_id = project_id or os.environ["CI_PROJECT_ID"]
+        self.project_id = project_id or require_env("CI_PROJECT_ID")
         self.head_sha = head_sha or os.environ.get("CI_COMMIT_SHA", "")
         self.accepting_user = accepting_user or os.environ.get("SPA_ACCEPTING_USER", "")
         self.finding_id = finding_id or os.environ.get("SPA_ACCEPT_FINDING_ID", "")

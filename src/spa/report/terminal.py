@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from pathlib import Path
 
 from spa.orchestrator import ReviewRun
@@ -12,10 +13,25 @@ SEVERITY_COLOR = {
     "low": "\033[36m",
 }
 RESET = "\033[0m"
+PASS_COLOR = "\033[1;32m"
+FAIL_COLOR = "\033[1;31m"
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
 
 
-def format_report(run: ReviewRun, repo_root: Path) -> str:
+def format_report(
+    run: ReviewRun, repo_root: Path, color: bool = True, rollout_mode: str | None = None
+) -> str:
+    """`color=False` strips every ANSI escape (severity + PASS/FAIL) --
+    needed for any surface that renders this as Markdown/HTML rather than a
+    real terminal (e.g. GitHub's GITHUB_STEP_SUMMARY), where raw escape
+    codes show up as either invisible noise or literal garbage characters
+    instead of color.
+
+    `rollout_mode` is only used to make the final status line legible: in
+    shadow/advisory mode `passed` is always true regardless of findings
+    (DESIGN.md §2.7), so "PASS (9 blocking finding(s))" on its own reads
+    like a contradiction rather than "nothing's enforced yet.\""""
+    reset = RESET if color else ""
     lines: list[str] = []
     lines.append(f"Security Pipeline Agent — reviewed {run.file_count} file(s) in {repo_root}")
     lines.append(
@@ -37,6 +53,17 @@ def format_report(run: ReviewRun, repo_root: Path) -> str:
             f"Warning: {run.stats['parse_failures']} finding(s) returned by the model "
             "could not be parsed and were dropped."
         )
+
+    visible = [f for f in run.findings if not f.suppressed]
+    if visible:
+        counts = Counter(f.severity for f in visible)
+        lines.append(
+            "Findings: "
+            + ", ".join(
+                f"{counts[s]} {s}" for s in ("critical", "high", "medium", "low") if counts[s]
+            )
+            + f" ({len(visible)} total)"
+        )
     lines.append("")
 
     if not run.findings:
@@ -44,11 +71,11 @@ def format_report(run: ReviewRun, repo_root: Path) -> str:
     else:
         ordered = sorted(run.findings, key=lambda f: SEVERITY_ORDER.get(f.severity, 9))
         for finding in ordered:
-            color = SEVERITY_COLOR.get(finding.severity, "")
+            severity_color = SEVERITY_COLOR.get(finding.severity, "") if color else ""
             location = f"{finding.file}:{finding.line_start}-{finding.line_end}"
             cwe_suffix = f" [{finding.cwe}]" if finding.cwe else ""
             lines.append(
-                f"{color}[{finding.severity.upper()}]{RESET} {location} "
+                f"{severity_color}[{finding.severity.upper()}]{reset} {location} "
                 f"({finding.skill or finding.scanner}/{finding.rule_id}){cwe_suffix}"
             )
             lines.append(f"  {finding.message}")
@@ -70,9 +97,16 @@ def format_report(run: ReviewRun, repo_root: Path) -> str:
         lines.append("")
 
     status = "PASS" if run.decision.passed else "FAIL"
-    lines.append(
-        f"Policy decision: {status} ({len(run.decision.blocking_findings)} blocking finding(s))"
-    )
+    status_color = (PASS_COLOR if run.decision.passed else FAIL_COLOR) if color else ""
+    blocking_count = len(run.decision.blocking_findings)
+    if blocking_count and rollout_mode is not None and rollout_mode != "blocking":
+        detail = (
+            f"{blocking_count} finding(s) would block in `blocking` mode -- currently "
+            f"`{rollout_mode}`, nothing is enforced yet"
+        )
+    else:
+        detail = f"{blocking_count} blocking finding(s)"
+    lines.append(f"Policy decision: {status_color}{status}{reset} ({detail})")
     return "\n".join(lines)
 
 

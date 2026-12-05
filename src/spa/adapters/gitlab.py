@@ -6,6 +6,7 @@ from pathlib import Path
 
 import httpx
 
+from spa.adapters.base import require_env
 from spa.context import FileDiff, RunMode
 from spa.finding import Finding, PolicyDecision
 from spa.report.comments import SUMMARY_MARKER, build_inline_comment, build_summary_comment
@@ -38,7 +39,7 @@ class GitLabAdapter:
         base_sha: str | None = None,
         client: httpx.Client | None = None,
     ):
-        self.project_id = project_id or os.environ["CI_PROJECT_ID"]
+        self.project_id = project_id or require_env("CI_PROJECT_ID")
         self.mr_iid = mr_iid if mr_iid is not None else _mr_iid_from_env()
         self.is_fork = is_fork if is_fork is not None else _is_fork_from_env(self.project_id)
         # The predefined variable for exactly what diff mode needs to diff
@@ -77,11 +78,13 @@ class GitLabAdapter:
             for item in resp.json()
         ]
 
-    def post_review_comments(self, findings: list[Finding], decision: PolicyDecision) -> None:
+    def post_review_comments(
+        self, findings: list[Finding], decision: PolicyDecision, rollout_mode: str | None = None
+    ) -> None:
         if self.mr_iid is None:
             return
         notes_url = f"/projects/{self.project_id}/merge_requests/{self.mr_iid}/notes"
-        summary = build_summary_comment(findings, decision)
+        summary = build_summary_comment(findings, decision, rollout_mode)
         existing = self._find_summary_note_id()
         if existing is not None:
             self._client.put(f"{notes_url}/{existing}", json={"body": summary}).raise_for_status()

@@ -74,7 +74,7 @@ jobs:
       - uses: <owner>/security-pipeline-agent@main
         with:
           trivy-report: trivy-report.json
-          llm-api-key: ${{ secrets.LLM_API_KEY }}
+          anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }} # or deepseek-api-key
 ```
 
 Two things that aren't obvious until you hit them:
@@ -105,7 +105,7 @@ ai-security-review:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_DRAFT != "true"
   script: ["spa-agent review --platform gitlab --trivy-report trivy-report.json"]
   variables:
-    LLM_API_KEY: $LLM_API_KEY
+    ANTHROPIC_API_KEY: $ANTHROPIC_API_KEY # or DEEPSEEK_API_KEY
   artifacts:
     paths: [gl-sast-report.json, spa-audit.json]
     when: always
@@ -119,7 +119,7 @@ runner can pull from) before this works.
 
 ```bash
 pip install -e .
-export LLM_API_KEY=sk-ant-...   # or 
+export ANTHROPIC_API_KEY=sk-ant-...   # or DEEPSEEK_API_KEY
 spa-agent review --repo . --mode diff --base main
 ```
 
@@ -143,9 +143,12 @@ a PR shouldn't be able to loosen its own gate (`docs/DESIGN.md` §8).
 | `exceptions_path`   | `.spa-exceptions.json`    | A JSON map of `{finding_fingerprint: {approved_by, justification, expires}}`; an approved, unexpired entry suppresses blocking for that exact finding only. |
 | `review_fork_prs`   | `false`                   | A fork PR trigger still exposes this job's API keys to a job about to send that fork's content to an LLM (`docs/DESIGN.md` §8). Left unresolved by design in `docs/PRD.md` §10 — default is to refuse (routed through the same fail-open/fail-closed handling as any other internal error) until a repo opts in. |
 
-Every CLI flag (`--fail-on`, `--rollout-mode`, `--require-evidence`, `--max-findings`,
-`--exceptions-path`) overrides the matching `.spa.yml` field when explicitly passed; omit the flag
-to use whatever `.spa.yml` says (or the defaults above, for a repo with no `.spa.yml` at all).
+Every CLI flag (`--fail-on`, `--rollout-mode`, `--require-evidence`/`--no-require-evidence`,
+`--max-findings`, `--exceptions-path`) overrides the matching `.spa.yml` field when explicitly
+passed — `--require-evidence` is the one that can override in either direction (`--no-require-evidence`
+forces it off even when `.spa.yml` sets `require_evidence: true`); the others only ever tighten what
+`.spa.yml` says, since there's no "unset a severity floor" equivalent. Omit a flag to use whatever
+`.spa.yml` says (or the defaults above, for a repo with no `.spa.yml` at all).
 
 ### Fail-open / fail-closed
 

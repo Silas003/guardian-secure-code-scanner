@@ -1,10 +1,26 @@
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
 from spa.context import FileDiff, RunMode
 from spa.finding import Finding, PolicyDecision
+
+
+def require_env(name: str) -> str:
+    """A clean, actionable error instead of a bare KeyError traceback when a
+    platform adapter's assumed-set-by-CI env var is missing (e.g. running
+    `--platform github` outside GitHub Actions). Raises RuntimeError so it
+    flows through the same fail-open/fail-closed handling as any other
+    internal error (DESIGN.md's §7 NFR)."""
+    value = os.environ.get(name)
+    if not value:
+        raise RuntimeError(
+            f"{name} is not set -- this adapter expects to run inside its platform's CI "
+            f"job (which sets {name} automatically); set it yourself to run this locally"
+        )
+    return value
 
 
 @runtime_checkable
@@ -16,7 +32,9 @@ class PlatformAdapter(Protocol):
 
     def get_diff(self) -> list[FileDiff]: ...
 
-    def post_review_comments(self, findings: list[Finding], decision: PolicyDecision) -> None: ...
+    def post_review_comments(
+        self, findings: list[Finding], decision: PolicyDecision, rollout_mode: str | None = None
+    ) -> None: ...
 
     def upload_sarif(self, sarif_doc: dict) -> None: ...
 
