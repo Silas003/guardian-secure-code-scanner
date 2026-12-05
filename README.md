@@ -74,7 +74,7 @@ jobs:
       - uses: <owner>/security-pipeline-agent@main
         with:
           trivy-report: trivy-report.json
-          anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+          llm-api-key: ${{ secrets.LLM_API_KEY }}
 ```
 
 Two things that aren't obvious until you hit them:
@@ -105,7 +105,7 @@ ai-security-review:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_DRAFT != "true"
   script: ["spa-agent review --platform gitlab --trivy-report trivy-report.json"]
   variables:
-    ANTHROPIC_API_KEY: $ANTHROPIC_API_KEY
+    LLM_API_KEY: $LLM_API_KEY
   artifacts:
     paths: [gl-sast-report.json, spa-audit.json]
     when: always
@@ -119,7 +119,7 @@ runner can pull from) before this works.
 
 ```bash
 pip install -e .
-export ANTHROPIC_API_KEY=sk-ant-...   # or DEEPSEEK_API_KEY
+export LLM_API_KEY=sk-ant-...   # or 
 spa-agent review --repo . --mode diff --base main
 ```
 
