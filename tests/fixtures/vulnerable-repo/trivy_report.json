@@ -1,0 +1,18 @@
+{
+  "Results": [
+    {
+      "Target": "requirements.txt",
+      "Vulnerabilities": [
+        {
+          "VulnerabilityID": "CVE-2018-18074",
+          "PkgName": "requests",
+          "InstalledVersion": "2.6.0",
+          "FixedVersion": "2.20.0",
+          "Severity": "HIGH",
+          "Title": "python-requests: Information disclosure from malicious URL",
+          "CweIDs": ["CWE-200"]
+        }
+      ]
+    }
+  ]
+}

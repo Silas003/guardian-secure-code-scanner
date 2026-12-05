@@ -1,0 +1,542 @@
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+from spa.baseline import DEFAULT_BASELINE_FILENAME, commit_and_push_baseline
+from spa.config import load_config
+from spa.orchestrator import run_review
+from spa.report.sarif import build_sarif
+from spa.report.terminal import format_report, write_json_artifact
+from spa.sources.llm_skill_reviewer import DEFAULT_CONCURRENCY
+
+DEFAULT_SKILLS_DIR = Path(__file__).resolve().parents[2] / "skills"
+DEFAULT_AUDIT_ARTIFACT_FILENAME = "spa-audit.json"
+
+
+def _env(name: str) -> str | None:
+    """A Docker-action's `args:` list is static -- it can't conditionally
+    omit a flag per-input -- so action.yml passes optional inputs as SPA_*
+    env vars instead; this is the single place that reads them back as CLI
+    defaults. An explicit flag always wins over the env var."""
+    return os.environ.get(name) or None
+
+
+def _add_review_parser(subparsers: argparse._SubParsersAction) -> None:
+    parser = subparsers.add_parser(
+        "review", help="Run the skill-based LLM review against a local repo"
+    )
+    parser.add_argument(
+        "--repo", default=".", help="Path to the repository to review (default: cwd)"
+    )
+    parser.add_argument("--mode", choices=["diff", "full"], default=_env("SPA_MODE"))
+    parser.add_argument(
+        "--platform",
+        choices=["local", "github", "gitlab"],
+        default="local",
+        help="'local' prints to the terminal only; 'github'/'gitlab' also post PR/MR comments, "
+        "upload SARIF, and write a job summary via that platform's adapter",
+    )
+    parser.add_argument(
+        "--base", default=None, help="Base ref for diff mode (default: working tree vs HEAD)"
+    )
+    parser.add_argument(
+        "--max-files", type=int, default=40, help="Max files to review in full mode"
+    )
+    parser.add_argument(
+        "--fail-on",
+        choices=["critical", "high", "medium", "low"],
+        default=_env("SPA_FAIL_ON"),
+        help="Severity floor; overrides .spa.yml if set (default: .spa.yml, else 'high')",
+    )
+    parser.add_argument(
+        "--rollout-mode",
+        choices=["shadow", "advisory", "blocking"],
+        default=_env("SPA_ROLLOUT_MODE"),
+        help="Overrides .spa.yml if set (default: .spa.yml, else 'shadow' -- logs only)",
+    )
+    parser.add_argument(
+        "--skills-dir",
+        default=_env("SPA_SKILLS_DIR") or str(DEFAULT_SKILLS_DIR),
+        help="Defaults to SPA_SKILLS_DIR (set by the packaged image to the pinned skill "
+        "library -- DESIGN.md §2.4) or, in a source checkout, the repo's own skills/",
+    )
+    parser.add_argument("--json-out", default=None, help="Optional path to write a JSON artifact")
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=DEFAULT_CONCURRENCY,
+        help="Max concurrent LLM API calls",
+    )
+    parser.add_argument(
+        "--sonar-report",
+        default=_env("SPA_SONAR_REPORT"),
+        help="Path to a recorded SonarQube issues-search JSON export",
+    )
+    parser.add_argument(
+        "--trivy-report",
+        default=_env("SPA_TRIVY_REPORT"),
+        help="Path to a recorded Trivy JSON report",
+    )
+    parser.add_argument(
+        "--baseline-path",
+        default=None,
+        help="Full-scan mode only: path to the baseline file (default: <repo>/.spa-baseline.json)",
+    )
+    parser.add_argument(
+        "--commit-baseline",
+        action="store_true",
+        help="Full-scan mode only: commit and push the baseline file if it changed. A full-scan "
+        "CI job runs on a fresh checkout every time, so without this the baseline is lost between "
+        "runs (DESIGN.md §6 expects it committed). Needs a checkout with push access.",
+    )
+    parser.add_argument(
+        "--baseline-branch",
+        default=None,
+        help="Branch to push the baseline commit to with --commit-baseline (default: current HEAD)",
+    )
+    parser.add_argument(
+        "--sarif-out",
+        default=None,
+        help="Optional path to write a SARIF 2.1.0 report",
+    )
+    parser.add_argument(
+        "--require-evidence",
+        action="store_true",
+        default=None,
+        help="Require reproducible evidence (regression test or second-pass refute) before a "
+        "confirmed finding can block; overrides .spa.yml if set",
+    )
+    parser.add_argument(
+        "--max-findings",
+        type=int,
+        default=None,
+        help="Cap the total number of reported findings, keeping the highest-severity ones; "
+        "overrides .spa.yml if set",
+    )
+    parser.add_argument(
+        "--exceptions-path",
+        default=None,
+        help="Path to the exception list (default: <repo>/.spa-exceptions.json per .spa.yml)",
+    )
+    parser.add_argument(
+        "--patch-store",
+        default=None,
+        help="Optional path to persist each confirmed finding's suggested_fix as a SHA-bound "
+        "pending patch, for a later `spa-agent remediate` run to pick up on Accept",
+    )
+    parser.add_argument(
+        "--timeout-seconds",
+        type=float,
+        default=None,
+        help="Hard wall-clock cap on the LLM review pass; anything not yet started when it's "
+        "hit is cancelled with an explicit skip count logged (PRD.md cost/latency NFR)",
+    )
+    parser.add_argument(
+        "--max-total-tokens",
+        type=int,
+        default=None,
+        help="Hard cap on total input+output tokens across the LLM review pass; same "
+        "logged-skip behavior as --timeout-seconds",
+    )
+
+
+def _add_remediate_parser(subparsers: argparse._SubParsersAction) -> None:
+    parser = subparsers.add_parser(
+        "remediate",
+        help="Write-scoped: apply an already-accepted, SHA-bound patch (separate job only; "
+        "DESIGN.md §2.9)",
+    )
+    parser.add_argument("--repo", default=".", help="Path to the checked-out repo/branch")
+    parser.add_argument("--platform", choices=["github", "gitlab"], required=True)
+    parser.add_argument("--branch", required=True, help="Branch to push the committed fix to")
+    parser.add_argument(
+        "--patch-store",
+        default=None,
+        help="Path to the pending-patches file written by the review job "
+        "(default: <repo>/.spa-patches.json)",
+    )
+
+
+def _run_remediate(args: argparse.Namespace) -> None:
+    from spa.remediation.patch_store import DEFAULT_PATCH_STORE_FILENAME, load_patch
+    from spa.remediation.sha_binding import is_patch_current
+
+    repo_root = Path(args.repo).resolve()
+    if args.platform == "github":
+        from spa.remediation.adapters import GitHubRemediationAdapter
+
+        adapter = GitHubRemediationAdapter(repo_root=repo_root)
+    else:
+        from spa.remediation.adapters import GitLabRemediationAdapter
+
+        adapter = GitLabRemediationAdapter(repo_root=repo_root)
+
+    accept_event = adapter.get_accept_event()
+    if not accept_event.finding_id:
+        print("spa-agent: error: no finding id for this Accept event", file=sys.stderr)
+        sys.exit(2)
+
+    patch_store_path = (
+        Path(args.patch_store) if args.patch_store else repo_root / DEFAULT_PATCH_STORE_FILENAME
+    )
+    patch = load_patch(accept_event.finding_id, patch_store_path)
+    if patch is None:
+        print(
+            f"spa-agent: error: no pending patch found for finding {accept_event.finding_id}",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+    if not is_patch_current(patch, accept_event.head_sha):
+        adapter.post_comment(
+            "The branch moved since this fix was generated (patch targets "
+            f"`{patch.target_sha[:8]}`, HEAD is now `{accept_event.head_sha[:8]}`). "
+            "Regenerating instead of applying a stale patch."
+        )
+        print("spa-agent: patch is stale; regeneration requested, not applied", file=sys.stderr)
+        sys.exit(3)
+
+    result = adapter.commit_patch(patch, args.branch)
+    adapter.trigger_rerun()
+    print(f"spa-agent: committed accepted fix as {result.sha} ({result.url})")
+    sys.exit(0)
+
+
+def _add_lifecycle_parser(subparsers: argparse._SubParsersAction) -> None:
+    parser = subparsers.add_parser(
+        "lifecycle",
+        help="Record a Reject/Ignore/Request-exception decision from a PR/MR comment "
+        "(read-only; Accept goes through `spa-agent remediate` since it needs write "
+        "credentials -- DESIGN.md §2.9, PRD.md FR11)",
+    )
+    parser.add_argument("--repo", default=".", help="Path to the checked-out repo")
+    parser.add_argument("--platform", choices=["github", "gitlab"], required=True)
+    parser.add_argument(
+        "--lifecycle-log",
+        default=None,
+        help="Path to the decisions log (default: <repo>/.spa-lifecycle.json)",
+    )
+    parser.add_argument(
+        "--pending-exceptions",
+        default=None,
+        help="Path to the pending-exceptions file a security approver reviews "
+        "(default: <repo>/.spa-pending-exceptions.json)",
+    )
+
+
+def _run_lifecycle(args: argparse.Namespace) -> None:
+    from datetime import date
+
+    from spa.remediation.commands import command_from_github_event, command_from_gitlab_event
+    from spa.remediation.lifecycle import (
+        DEFAULT_LIFECYCLE_LOG_FILENAME,
+        DEFAULT_PENDING_EXCEPTIONS_FILENAME,
+        record_decision,
+        request_exception,
+    )
+
+    repo_root = Path(args.repo).resolve()
+    event = (
+        command_from_github_event() if args.platform == "github" else command_from_gitlab_event()
+    )
+    command = event.command
+
+    if command is None or command.action not in ("reject", "ignore", "exception"):
+        print(
+            "spa-agent: error: no reject/ignore/exception command found in the triggering "
+            "comment",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+    user = event.user or "unknown"
+    today = date.today()
+    log_path = (
+        Path(args.lifecycle_log)
+        if args.lifecycle_log
+        else repo_root / DEFAULT_LIFECYCLE_LOG_FILENAME
+    )
+    record_decision(
+        log_path, command.finding_id, command.action, user, command.justification, today
+    )
+
+    acknowledgment = (
+        f"Recorded **{command.action}** for finding `{command.finding_id}` (by @{user})."
+    )
+    if command.action == "exception":
+        pending_path = (
+            Path(args.pending_exceptions)
+            if args.pending_exceptions
+            else repo_root / DEFAULT_PENDING_EXCEPTIONS_FILENAME
+        )
+        request_exception(
+            pending_path, command.finding_id, user, command.justification or "", today
+        )
+        acknowledgment += " A security approver needs to review and approve this request."
+
+    if args.platform == "github":
+        from spa.adapters.github import GitHubAdapter
+
+        adapter = GitHubAdapter()
+    else:
+        from spa.adapters.gitlab import GitLabAdapter
+
+        adapter = GitLabAdapter()
+    adapter.post_comment(acknowledgment)
+
+    print(f"spa-agent: {acknowledgment}")
+    sys.exit(0)
+
+
+DEFAULT_EVAL_CASES_DIR = Path(__file__).resolve().parents[2] / "tests" / "eval" / "historical-prs"
+
+
+def _add_eval_parser(subparsers: argparse._SubParsersAction) -> None:
+    parser = subparsers.add_parser(
+        "eval",
+        help="Offline eval harness over historical-PR cases (IMPLEMENTATION_PLAN.md Phase 7) -- "
+        "makes real LLM calls; run on a schedule, not every commit",
+    )
+    parser.add_argument("--cases-dir", default=str(DEFAULT_EVAL_CASES_DIR))
+    parser.add_argument("--skills-dir", default=_env("SPA_SKILLS_DIR") or str(DEFAULT_SKILLS_DIR))
+    parser.add_argument(
+        "--baseline",
+        default=None,
+        help="Path to a previous run's saved report; fails the release gate if precision or "
+        "injection resistance regressed",
+    )
+    parser.add_argument(
+        "--save-report", default=None, help="Path to write this run's report as JSON"
+    )
+
+
+def _run_eval(args: argparse.Namespace) -> None:
+    import json
+    from dataclasses import asdict
+
+    from spa.eval.harness import load_report, run_harness, save_report
+    from spa.eval.metrics import check_regression
+    from spa.triage.factory import build_client
+
+    try:
+        client = build_client()
+        report = run_harness(client, Path(args.skills_dir), Path(args.cases_dir))
+    except RuntimeError as exc:
+        print(f"spa-agent: error: {exc}", file=sys.stderr)
+        sys.exit(2)
+    print(json.dumps(asdict(report), indent=2))
+
+    if args.save_report:
+        save_report(report, Path(args.save_report))
+
+    if args.baseline:
+        baseline = load_report(Path(args.baseline))
+        if baseline is not None:
+            failures = check_regression(report, baseline)
+            if failures:
+                for failure in failures:
+                    print(f"spa-agent: eval regression: {failure}", file=sys.stderr)
+                sys.exit(1)
+    sys.exit(0)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="spa-agent")
+    subparsers = parser.add_subparsers(dest="command")
+    _add_review_parser(subparsers)
+    _add_remediate_parser(subparsers)
+    _add_lifecycle_parser(subparsers)
+    _add_eval_parser(subparsers)
+    args = parser.parse_args()
+
+    if args.command == "remediate":
+        _run_remediate(args)
+        return
+
+    if args.command == "lifecycle":
+        _run_lifecycle(args)
+        return
+
+    if args.command == "eval":
+        _run_eval(args)
+        return
+
+    if args.command != "review":
+        print(
+            "spa-agent: Phase 0 bootstrap complete. Run `spa-agent review --help` to get started."
+        )
+        return
+
+    repo_root = Path(args.repo).resolve()
+    config = load_config(repo_root)
+    exceptions_path = (
+        Path(args.exceptions_path) if args.exceptions_path else repo_root / config.exceptions_path
+    )
+
+    adapter = None
+    if args.platform == "github":
+        from spa.adapters.github import GitHubAdapter
+
+        adapter = GitHubAdapter()
+    elif args.platform == "gitlab":
+        from spa.adapters.gitlab import GitLabAdapter
+
+        adapter = GitLabAdapter()
+
+    mode = args.mode
+    if mode is None:
+        mode = adapter.get_run_mode() if adapter is not None else "diff"
+
+    # Diff mode needs a base ref to diff against. Without --base explicitly
+    # given, there is otherwise no CLI flag supplying it in CI -- falling
+    # through to run_review's own default compares the clean checkout
+    # against itself (always empty: "no findings", not an error, so this
+    # silently under-reviews every PR until fixed).
+    base = args.base
+    if base is None and adapter is not None:
+        base = getattr(adapter, "base_sha", None)
+
+    rollout_mode = args.rollout_mode if args.rollout_mode is not None else config.rollout_mode
+    baseline_path = (
+        Path(args.baseline_path) if args.baseline_path else repo_root / DEFAULT_BASELINE_FILENAME
+    )
+
+    try:
+        # Fork-PR safety (DESIGN.md §8): a fork PR trigger still exposes
+        # GITHUB_TOKEN/API keys to this job even though the content under
+        # review is untrusted. PRD.md §10 leaves "should fork PRs be
+        # reviewed at all" as an explicit open question -- default to
+        # refusing before the LLM is ever touched, routed through the same
+        # fail-open/fail-closed handling as any other internal error, unless
+        # a repo has deliberately opted in via `.spa.yml`.
+        if getattr(adapter, "is_fork", False) and not config.review_fork_prs:
+            raise RuntimeError(
+                "refusing to run the LLM reviewer against a fork PR's content "
+                "(set review_fork_prs: true in .spa.yml to override)"
+            )
+
+        run = run_review(
+            repo_root=repo_root,
+            mode=mode,
+            base=base,
+            max_files=args.max_files,
+            fail_on=args.fail_on if args.fail_on is not None else config.fail_on,
+            skills_dir=Path(args.skills_dir),
+            concurrency=args.concurrency,
+            on_progress=lambda msg: print(msg, flush=True),
+            sonar_report=Path(args.sonar_report) if args.sonar_report else None,
+            trivy_report=Path(args.trivy_report) if args.trivy_report else None,
+            baseline_path=baseline_path,
+            sarif_path=Path(args.sarif_out) if args.sarif_out else None,
+            require_evidence=(
+                args.require_evidence
+                if args.require_evidence is not None
+                else config.require_evidence
+            ),
+            max_findings=(
+                args.max_findings if args.max_findings is not None else config.max_findings
+            ),
+            rollout_mode=rollout_mode,
+            exceptions_path=exceptions_path,
+            patch_store_path=Path(args.patch_store) if args.patch_store else None,
+            timeout_seconds=args.timeout_seconds,
+            max_total_tokens=args.max_total_tokens,
+        )
+    except RuntimeError as exc:
+        # Fail-open/fail-closed (PRD.md §7 NFR, IMPLEMENTATION_PLAN.md Phase 8):
+        # an internal error (scanner/API/timeout) during shadow/advisory never
+        # blocks the PR -- there's nothing to gate on yet in those modes --
+        # but once a repo relies on `blocking`, an outage must fail closed
+        # rather than silently letting an unreviewed PR through.
+        warning = f"spa-agent: internal error: {exc}"
+        print(warning, file=sys.stderr)
+        if adapter is not None:
+            # This reporting step itself must never crash the fail-open/
+            # fail-closed decision below -- it already failed once to get
+            # here; a second failure (e.g. a permission error writing the
+            # job summary) must not turn into an unhandled traceback.
+            try:
+                adapter.post_job_summary(
+                    f"⚠️ Security Pipeline Agent could not complete this run: {exc}\n\n"
+                    f"Rollout mode: `{rollout_mode}`."
+                )
+            except Exception as summary_exc:
+                print(
+                    f"spa-agent: warning: post_job_summary failed: {summary_exc}", file=sys.stderr
+                )
+        if rollout_mode == "blocking":
+            print("spa-agent: failing closed (rollout_mode: blocking)", file=sys.stderr)
+            sys.exit(2)
+        print(
+            f"spa-agent: failing open (rollout_mode: {rollout_mode}) -- exiting 0 despite "
+            "the error",
+            file=sys.stderr,
+        )
+        sys.exit(0)
+
+    print()
+    print(format_report(run, repo_root))
+
+    # Audit artifact (DESIGN.md §2.8): every run writes one. Locally this is
+    # opt-in via --json-out; under a CI platform it's unconditional, since in
+    # shadow mode (PRD.md §11) this artifact is the *only* output -- nothing
+    # gets posted.
+    json_out = Path(args.json_out) if args.json_out else None
+    if json_out is None and adapter is not None:
+        json_out = repo_root / DEFAULT_AUDIT_ARTIFACT_FILENAME
+    if json_out is not None:
+        try:
+            write_json_artifact(run, json_out)
+            print(f"\nWrote JSON artifact to {json_out}")
+        except OSError as exc:
+            print(f"spa-agent: warning: could not write JSON artifact: {exc}", file=sys.stderr)
+
+    if args.commit_baseline and mode == "full":
+        _, baseline_commit_message = commit_and_push_baseline(
+            repo_root, baseline_path, branch=args.baseline_branch
+        )
+        out = sys.stderr if "failed" in baseline_commit_message else sys.stdout
+        print(f"spa-agent: {baseline_commit_message}", file=out)
+
+    # Rollout mode gates what gets posted, not just whether the job fails
+    # (IMPLEMENTATION_PLAN.md Phase 7 / PRD.md §11): shadow posts nothing at
+    # all -- the audit artifact above is the entire output; advisory and
+    # blocking both post, differing only in whether `run.decision.passed`
+    # (already mode-aware from the Policy Engine) fails the job below.
+    if adapter is not None and rollout_mode != "shadow":
+        scanners = ["llm_skill_review"]
+        if args.sonar_report:
+            scanners.append("sonarqube")
+        if args.trivy_report:
+            scanners.append("trivy")
+
+        # Each reporting action is independent: e.g. SARIF upload needs
+        # GitHub Advanced Security on a private repo and will 403 without
+        # it, but that must never take down comment-posting or the job
+        # summary, and must never crash the process outside the
+        # fail-open/fail-closed handling above (that only covers run_review
+        # itself, not these post-run reporting calls).
+        for action, label in (
+            (
+                lambda: adapter.post_review_comments(run.findings, run.decision),
+                "post_review_comments",
+            ),
+            (
+                lambda: adapter.upload_sarif(build_sarif(run.findings, scanners=scanners)),
+                "upload_sarif",
+            ),
+            (lambda: adapter.post_job_summary(format_report(run, repo_root)), "post_job_summary"),
+        ):
+            try:
+                action()
+            except Exception as exc:
+                print(f"spa-agent: warning: {label} failed: {exc}", file=sys.stderr)
+
+    sys.exit(0 if run.decision.passed else 1)
+
+
+if __name__ == "__main__":
+    main()

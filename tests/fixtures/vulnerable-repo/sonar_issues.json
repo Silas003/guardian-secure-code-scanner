@@ -1,0 +1,18 @@
+{
+  "issues": [
+    {
+      "key": "AYn3qWexampleKey",
+      "rule": "python:S2077",
+      "severity": "BLOCKER",
+      "component": "vulnerable-repo:api/db.py",
+      "line": 5,
+      "textRange": {
+        "startLine": 5,
+        "endLine": 5
+      },
+      "message": "Change this code to not construct SQL queries directly from user-controlled data.",
+      "type": "VULNERABILITY",
+      "cwe": "CWE-89"
+    }
+  ]
+}
