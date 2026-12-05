@@ -1,0 +1,8 @@
+# Security Pipeline Agent config for this repo (dogfooding).
+# Schema: src/spa/config.py (SpaConfig). See PRD.md §11 for the shadow -> advisory -> blocking
+# rollout and DESIGN.md §2.7 for how the Policy Engine uses these fields.
+
+rollout_mode: shadow # start every new repo here; promote only once precision is measured
+fail_on: high
+require_evidence: false
+exceptions_path: .spa-exceptions.json

@@ -1,0 +1,31 @@
+# Starter .spa.yml for a repo adopting the Security Pipeline Agent.
+# Copy this to the repo root as `.spa.yml`. Schema: src/spa/config.py (SpaConfig).
+# Put this file behind branch protection / CODEOWNERS requiring security-team
+# review to change (PRD.md FR19) -- it's the per-repo gate's own config.
+
+# Per-repo staged rollout (PRD.md §11): start every new repo in shadow mode --
+# the agent runs and records what it would have done, but posts nothing and
+# never fails the job. Promote to advisory once you're reading the shadow-mode
+# audit artifacts and trust the signal; promote to blocking only once that
+# repo's measured precision/false-positive rate clears the bar.
+rollout_mode: shadow # shadow | advisory | blocking
+
+# Minimum severity that can block a merge once rollout_mode: blocking.
+fail_on: high # critical | high | medium | low
+
+# When true, a confirmed, blocking-eligible finding must also produce
+# reproducible evidence (a generated regression test, or survive an
+# independent second-pass review) before it's allowed to actually block --
+# see DESIGN.md §2.6. Findings that fail to produce evidence are downgraded
+# to non-blocking, not dropped.
+require_evidence: false
+
+# Hard cap on the number of findings reported per run, keeping the
+# highest-severity ones; the skip count is always logged, never silent.
+# Leave unset for no cap.
+# max_findings: 200
+
+# Path (relative to the repo root) to the exception list: a JSON map of
+# {finding_fingerprint: {approved_by, justification, expires}}. An approved,
+# unexpired entry suppresses blocking for that exact finding only.
+exceptions_path: .spa-exceptions.json
