@@ -1,0 +1,22 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+.idea/
+.env
+
+# Runtime artifacts a local/CI run produces -- not source
+.spa-baseline.json
+.spa-exceptions.json
+.spa-lifecycle.json
+.spa-pending-exceptions.json
+.spa-patches.json
+spa-audit.json
+spa-results.sarif.json
+spa-job-summary.md
+gl-sast-report.json
