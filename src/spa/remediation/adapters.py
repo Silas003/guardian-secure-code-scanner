@@ -1,0 +1,148 @@
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+
+import httpx
+
+from spa.adapters.base import AcceptEvent, CommitResult, Patch
+from spa.remediation.commands import command_from_github_event
+from spa.remediation.patch_apply import apply_and_commit
+
+GITHUB_API_BASE = "https://api.github.com"
+DEFAULT_GITLAB_API_BASE = "https://gitlab.com/api/v4"
+
+
+class GitHubRemediationAdapter:
+    """Write-scoped (DESIGN.md §2.9): only ever invoked from the separate
+    Remediation job, under a distinct token from the read-only Review job
+    (DESIGN.md §8 credential split). Deliberately does NOT implement
+    PlatformAdapter -- it has no `post_review_comments`/`upload_sarif`/
+    `get_diff` methods, so even if this object were handed a write-scoped
+    token by mistake inside the Review job's process, it structurally cannot
+    perform the Review job's reporting actions."""
+
+    name = "github"
+
+    def __init__(
+        self,
+        repo_root: Path,
+        token: str | None = None,
+        repository: str | None = None,
+        finding_id: str | None = None,
+        accepting_user: str | None = None,
+        head_sha: str | None = None,
+        pr_number: str | None = None,
+        client: httpx.Client | None = None,
+    ):
+        self.repo_root = Path(repo_root)
+        self.repository = repository or os.environ["GITHUB_REPOSITORY"]
+        self.head_sha = head_sha or os.environ.get("GITHUB_SHA", "")
+
+        # Prefer the real triggering comment (GITHUB_EVENT_PATH) over env
+        # vars assumed to be pre-populated by something else -- this is what
+        # makes Accept an actual PR-comment trigger (DESIGN.md §2.9).
+        event = command_from_github_event()
+        command = event.command
+        event_finding_id = command.finding_id if command and command.action == "accept" else None
+        self.accepting_user = (
+            accepting_user or event.user or os.environ.get("SPA_ACCEPTING_USER", "")
+        )
+        self.finding_id = (
+            finding_id or event_finding_id or os.environ.get("SPA_ACCEPT_FINDING_ID", "")
+        )
+        self.pr_number = pr_number or event.pr_number or os.environ.get("SPA_ACCEPT_PR_NUMBER")
+        token = token or os.environ.get("GITHUB_REMEDIATION_TOKEN", "")
+        self._client = client or httpx.Client(
+            base_url=GITHUB_API_BASE,
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+            timeout=30.0,
+        )
+
+    def get_accept_event(self) -> AcceptEvent:
+        return AcceptEvent(
+            finding_id=self.finding_id, accepting_user=self.accepting_user, head_sha=self.head_sha
+        )
+
+    def commit_patch(self, patch: Patch, branch: str) -> CommitResult:
+        result = apply_and_commit(self.repo_root, patch, self.get_accept_event())
+        subprocess.run(["git", "push", "origin", f"HEAD:{branch}"], cwd=self.repo_root, check=True)
+        return CommitResult(
+            sha=result.sha, url=f"https://github.com/{self.repository}/commit/{result.sha}"
+        )
+
+    def trigger_rerun(self) -> None:
+        """A no-op by design: GitHub Actions already re-triggers the PR's
+        workflows on the new push from commit_patch -- an explicit re-run
+        call here would be redundant, not an extra safety net."""
+
+    def post_comment(self, body: str) -> None:
+        if not self.pr_number:
+            return
+        self._client.post(
+            f"/repos/{self.repository}/issues/{self.pr_number}/comments", json={"body": body}
+        ).raise_for_status()
+
+
+class GitLabRemediationAdapter:
+    """Write-scoped (DESIGN.md §2.9) -- see GitHubRemediationAdapter's
+    docstring for the credential-separation rationale; the same applies
+    here relative to GitLabAdapter (the read-only review adapter).
+
+    Unlike GitHub Actions, a GitLab CI pipeline triggered by a note (comment)
+    doesn't automatically get that note's body/author as predefined CI
+    variables -- closing that gap for real needs a small webhook-receiver
+    outside this codebase that reads GitLab's Note Hook payload and sets
+    SPA_ACCEPT_FINDING_ID/SPA_ACCEPTING_USER/SPA_ACCEPT_MR_IID before
+    triggering the pipeline. This adapter reads those env vars; it does not
+    (and structurally cannot, without that receiver) parse the comment
+    itself."""
+
+    name = "gitlab"
+
+    def __init__(
+        self,
+        repo_root: Path,
+        token: str | None = None,
+        project_id: str | None = None,
+        finding_id: str | None = None,
+        accepting_user: str | None = None,
+        head_sha: str | None = None,
+        mr_iid: str | None = None,
+        api_base: str | None = None,
+        client: httpx.Client | None = None,
+    ):
+        self.repo_root = Path(repo_root)
+        self.project_id = project_id or os.environ["CI_PROJECT_ID"]
+        self.head_sha = head_sha or os.environ.get("CI_COMMIT_SHA", "")
+        self.accepting_user = accepting_user or os.environ.get("SPA_ACCEPTING_USER", "")
+        self.finding_id = finding_id or os.environ.get("SPA_ACCEPT_FINDING_ID", "")
+        self.mr_iid = mr_iid or os.environ.get("SPA_ACCEPT_MR_IID")
+        token = token or os.environ.get("GITLAB_REMEDIATION_TOKEN", "")
+        base = api_base or os.environ.get("CI_API_V4_URL", DEFAULT_GITLAB_API_BASE)
+        self._client = client or httpx.Client(
+            base_url=base, headers={"PRIVATE-TOKEN": token}, timeout=30.0
+        )
+
+    def get_accept_event(self) -> AcceptEvent:
+        return AcceptEvent(
+            finding_id=self.finding_id, accepting_user=self.accepting_user, head_sha=self.head_sha
+        )
+
+    def commit_patch(self, patch: Patch, branch: str) -> CommitResult:
+        result = apply_and_commit(self.repo_root, patch, self.get_accept_event())
+        subprocess.run(["git", "push", "origin", f"HEAD:{branch}"], cwd=self.repo_root, check=True)
+        return CommitResult(sha=result.sha, url="")
+
+    def trigger_rerun(self) -> None:
+        """A no-op by design: GitLab CI already re-runs the pipeline on the
+        new push to the MR's source branch from commit_patch."""
+
+    def post_comment(self, body: str) -> None:
+        if not self.mr_iid:
+            return
+        self._client.post(
+            f"/projects/{self.project_id}/merge_requests/{self.mr_iid}/notes",
+            json={"body": body},
+        ).raise_for_status()
