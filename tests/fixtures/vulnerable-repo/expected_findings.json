@@ -1,0 +1,30 @@
+[
+  {
+    "file": "api/views/accounts.py",
+    "line": 5,
+    "category": "authorization",
+    "severity": "high",
+    "description": "Broken object-level authorization: account lookup by caller-supplied id does not verify the requesting user owns the account."
+  },
+  {
+    "file": "api/db.py",
+    "line": 5,
+    "category": "injection",
+    "severity": "critical",
+    "description": "SQL injection via string interpolation of an untrusted username into a raw query."
+  },
+  {
+    "file": "config/settings.py",
+    "line": 1,
+    "category": "secrets",
+    "severity": "critical",
+    "description": "Hardcoded live-looking Stripe API key committed to source."
+  },
+  {
+    "file": "requirements.txt",
+    "line": 2,
+    "category": "dependency-security",
+    "severity": "high",
+    "description": "requests pinned to an old version (2.6.0) with known CVEs."
+  }
+]
