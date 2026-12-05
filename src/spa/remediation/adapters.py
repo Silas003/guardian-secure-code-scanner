@@ -7,7 +7,10 @@ from pathlib import Path
 import httpx
 
 from spa.adapters.base import AcceptEvent, CommitResult, Patch
-from spa.remediation.commands import command_from_github_event
+from spa.remediation.commands import (
+    command_from_github_event,
+    command_from_github_review_comment_event,
+)
 from spa.remediation.patch_apply import apply_and_commit
 
 GITHUB_API_BASE = "https://api.github.com"
@@ -39,12 +42,27 @@ class GitHubRemediationAdapter:
         self.repo_root = Path(repo_root)
         self.repository = repository or os.environ["GITHUB_REPOSITORY"]
         self.head_sha = head_sha or os.environ.get("GITHUB_SHA", "")
+        token = token or os.environ.get("GITHUB_REMEDIATION_TOKEN", "")
+        self._client = client or httpx.Client(
+            base_url=GITHUB_API_BASE,
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+            timeout=30.0,
+        )
 
         # Prefer the real triggering comment (GITHUB_EVENT_PATH) over env
         # vars assumed to be pre-populated by something else -- this is what
-        # makes Accept an actual PR-comment trigger (DESIGN.md §2.9).
+        # makes Accept an actual PR-comment trigger (DESIGN.md §2.9). Two
+        # distinct trigger shapes feed the same Accept flow: a `/spa accept
+        # <id>` typed anywhere in the PR conversation, or a bare "apply fix"
+        # reply on a finding's own inline comment (the id then comes from
+        # that parent comment's hidden marker, not the reply's text).
         event = command_from_github_event()
         command = event.command
+        if command is None or command.action != "accept":
+            review_event = command_from_github_review_comment_event(self._fetch_comment_body)
+            if review_event.command is not None:
+                event, command = review_event, review_event.command
+
         event_finding_id = command.finding_id if command and command.action == "accept" else None
         self.accepting_user = (
             accepting_user or event.user or os.environ.get("SPA_ACCEPTING_USER", "")
@@ -53,12 +71,15 @@ class GitHubRemediationAdapter:
             finding_id or event_finding_id or os.environ.get("SPA_ACCEPT_FINDING_ID", "")
         )
         self.pr_number = pr_number or event.pr_number or os.environ.get("SPA_ACCEPT_PR_NUMBER")
-        token = token or os.environ.get("GITHUB_REMEDIATION_TOKEN", "")
-        self._client = client or httpx.Client(
-            base_url=GITHUB_API_BASE,
-            headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
-            timeout=30.0,
-        )
+
+    def _fetch_comment_body(self, comment_id: int) -> str | None:
+        """Looks up an inline review comment's body by id -- needed to
+        resolve an "apply fix" reply's target finding, since the webhook
+        payload only gives `in_reply_to_id`, not the parent comment's text."""
+        response = self._client.get(f"/repos/{self.repository}/pulls/comments/{comment_id}")
+        if response.status_code != 200:
+            return None
+        return response.json().get("body")
 
     def get_accept_event(self) -> AcceptEvent:
         return AcceptEvent(

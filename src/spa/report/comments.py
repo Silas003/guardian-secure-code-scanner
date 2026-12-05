@@ -49,6 +49,14 @@ def build_summary_comment(findings: list[Finding], decision: PolicyDecision) -> 
 _SEVERITY_RANK = {"critical": 3, "high": 2, "medium": 1, "low": 0}
 
 
+def finding_marker(finding_id: str) -> str:
+    """A hidden marker embedded in every inline comment so a later reply
+    (e.g. "apply fix") can be traced back to the exact finding it replied
+    to -- GitHub/GitLab only give a reply's `in_reply_to_id`, not the parent
+    comment's text, so that lookup always starts from this marker."""
+    return f"<!-- spa-agent:finding:{finding_id} -->"
+
+
 def build_inline_comment(finding: Finding) -> str:
     """Body for a single deduplicated inline comment on the exact flagged
     line (DESIGN.md §2.8)."""
@@ -65,4 +73,10 @@ def build_inline_comment(finding: Finding) -> str:
     lines.append(
         f"\n_{finding.scanner}/{finding.rule_id}{f' ({finding.cwe})' if finding.cwe else ''}_"
     )
+    if finding.triage.suggested_fix:
+        lines.append(
+            "\n_Reply **apply fix** to this comment to have the suggested fix applied to this "
+            "PR automatically (the merge gate stays blocked until a new commit re-verifies it)._"
+        )
+    lines.append(finding_marker(finding.id))
     return "\n".join(lines)

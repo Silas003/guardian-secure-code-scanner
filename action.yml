@@ -97,17 +97,31 @@ runs:
 #           anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
 #
 #   ai-security-accept:
-#     if: github.event.comment != null && contains(github.event.comment.body, '/spa accept')
+#     # Two distinct trigger shapes feed the same Accept flow: a typed
+#     # `/spa accept <id>` (issue_comment -- general PR conversation) or a
+#     # bare "apply fix" reply on a finding's own inline comment
+#     # (pull_request_review_comment -- both must be in this workflow's
+#     # top-level `on:` for either to actually fire this job).
+#     if: >
+#       github.event.comment != null && (
+#         contains(github.event.comment.body, '/spa accept') ||
+#         contains(github.event.comment.body, 'apply fix')
+#       )
 #     permissions:
 #       contents: write          # distinct, narrower job -- write scope lives ONLY here
 #       pull-requests: write
 #     runs-on: ubuntu-latest
 #     steps:
 #       - uses: actions/checkout@v4
-#         with: { ref: ${{ github.event.issue.pull_request.head.ref }} }
+#         with: { ref: ${{ github.event.issue.pull_request.head.ref || github.event.pull_request.head.ref }} }
 #       - run: pip install .
 #       - run: spa-agent remediate --platform github --branch ${{ github.head_ref }}
 #         env: { GITHUB_REMEDIATION_TOKEN: ${{ secrets.GITHUB_REMEDIATION_TOKEN }} }
+#       # Deliberately no re-run step here: the push above already triggers
+#       # ai-security-review via its own `pull_request: [synchronize]`
+#       # trigger, and that job recognizes its own fix commit (the
+#       # Spa-Finding-Id trailer) and skips rather than silently re-passing --
+#       # a human pushes a new commit (or re-runs it) to actually clear the gate.
 #
 #   ai-security-lifecycle:
 #     # Reject/Ignore/Request-exception never need write credentials --

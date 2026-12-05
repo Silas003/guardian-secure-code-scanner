@@ -256,6 +256,80 @@ def test_diff_mode_in_ci_uses_adapter_base_sha_to_find_changed_files(tmp_path, m
     assert audit["file_count"] == 1  # only the newly-added file, not the whole repo
 
 
+def _init_git_repo_with_head_message(tmp_path, message):
+    import subprocess
+
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "T"], cwd=tmp_path, check=True)
+    (tmp_path / "app.py").write_text("x = 1\n")
+    subprocess.run(["git", "add", "app.py"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=tmp_path, check=True)
+    base_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=tmp_path, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    (tmp_path / "fixed.py").write_text("x = 2\n")
+    subprocess.run(["git", "add", "fixed.py"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", message], cwd=tmp_path, check=True)
+    return base_sha
+
+
+class _DiffAdapter(_RecordingAdapter):
+    def __init__(self, base_sha):
+        super().__init__()
+        self.base_sha = base_sha
+
+    def get_run_mode(self):
+        return "diff"
+
+
+def test_remediation_commit_skips_review_and_stays_blocked_in_blocking_mode(tmp_path, monkeypatch):
+    message = (
+        "spa-agent: apply accepted fix for finding abc123\n\n"
+        "Spa-Finding-Id: abc123\nSpa-Finding-Version: unknown\nSpa-Finding-Accepted-By: alice"
+    )
+    base_sha = _init_git_repo_with_head_message(tmp_path, message)
+    adapter_instance = _DiffAdapter(base_sha)
+    monkeypatch.setattr("spa.adapters.github.GitHubAdapter", lambda: adapter_instance)
+
+    exit_code = _run_cli(
+        monkeypatch,
+        ["review", "--repo", str(tmp_path), "--platform", "github", "--rollout-mode", "blocking"],
+    )
+
+    assert exit_code == 1
+    assert _DiffAdapter.calls == ["post_job_summary"]
+
+
+def test_remediation_commit_skips_review_and_passes_open_in_shadow_mode(tmp_path, monkeypatch):
+    message = "spa-agent: apply accepted fix for finding abc123\n\nSpa-Finding-Id: abc123"
+    base_sha = _init_git_repo_with_head_message(tmp_path, message)
+    adapter_instance = _DiffAdapter(base_sha)
+    monkeypatch.setattr("spa.adapters.github.GitHubAdapter", lambda: adapter_instance)
+
+    exit_code = _run_cli(
+        monkeypatch,
+        ["review", "--repo", str(tmp_path), "--platform", "github", "--rollout-mode", "shadow"],
+    )
+
+    assert exit_code == 0
+    assert _DiffAdapter.calls == ["post_job_summary"]
+
+
+def test_ordinary_commit_message_runs_review_normally(tmp_path, monkeypatch):
+    base_sha = _init_git_repo_with_head_message(tmp_path, "a normal human commit")
+    adapter_instance = _DiffAdapter(base_sha)
+    monkeypatch.setattr("spa.adapters.github.GitHubAdapter", lambda: adapter_instance)
+
+    exit_code = _run_cli(
+        monkeypatch,
+        ["review", "--repo", str(tmp_path), "--platform", "github", "--rollout-mode", "blocking"],
+    )
+
+    assert exit_code == 0
+    assert "post_review_comments" in _DiffAdapter.calls
+
+
 def test_shadow_mode_posts_nothing_via_platform_adapter(tmp_path, monkeypatch):
     (tmp_path / "requirements.txt").write_text("requests==2.6.0\n")
     _write_trivy_report(tmp_path / "trivy.json")

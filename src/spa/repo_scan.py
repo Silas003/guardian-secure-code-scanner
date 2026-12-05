@@ -240,3 +240,10 @@ def get_head_sha(repo_root: Path) -> str:
         return _run_git(repo_root, ["rev-parse", "HEAD"]).strip()
     except (subprocess.CalledProcessError, FileNotFoundError):
         return ""
+
+
+def get_head_commit_message(repo_root: Path) -> str:
+    try:
+        return _run_git(repo_root, ["log", "-1", "--format=%B", "HEAD"])
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return ""

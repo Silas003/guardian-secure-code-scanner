@@ -125,3 +125,108 @@ def test_non_blocking_eligible_finding_never_blocks():
     decision = evaluate([finding], config, {}, TODAY)
 
     assert decision.passed is True
+
+
+# -- block_thresholds (count-based gate; opt-in alternative to fail_on) --
+
+THRESHOLDS = {"critical": 1, "high": 1, "medium": 3, "low": 8}
+
+
+def test_block_thresholds_blocks_on_a_single_critical():
+    findings = [_finding(severity="critical", file="api/a.py")]
+    config = SpaConfig(rollout_mode="blocking", block_thresholds=THRESHOLDS)
+
+    decision = evaluate(findings, config, {}, TODAY)
+
+    assert decision.passed is False
+    assert decision.blocking_findings == [findings[0].id]
+
+
+def test_block_thresholds_blocks_on_a_single_high():
+    findings = [_finding(severity="high", file="api/a.py")]
+    config = SpaConfig(rollout_mode="blocking", block_thresholds=THRESHOLDS)
+
+    decision = evaluate(findings, config, {}, TODAY)
+
+    assert decision.passed is False
+
+
+def test_block_thresholds_does_not_block_below_the_medium_count():
+    findings = [
+        _finding(severity="medium", file=f"api/{i}.py", rule_id=f"r{i}") for i in range(2)
+    ]
+    config = SpaConfig(rollout_mode="blocking", block_thresholds=THRESHOLDS)
+
+    decision = evaluate(findings, config, {}, TODAY)
+
+    assert decision.passed is True
+    assert decision.blocking_findings == []
+
+
+def test_block_thresholds_blocks_once_medium_count_reaches_three():
+    findings = [
+        _finding(severity="medium", file=f"api/{i}.py", rule_id=f"r{i}") for i in range(3)
+    ]
+    config = SpaConfig(rollout_mode="blocking", block_thresholds=THRESHOLDS)
+
+    decision = evaluate(findings, config, {}, TODAY)
+
+    assert decision.passed is False
+    assert sorted(decision.blocking_findings) == sorted(f.id for f in findings)
+
+
+def test_block_thresholds_does_not_block_below_the_low_count():
+    findings = [
+        _finding(severity="low", file=f"api/{i}.py", rule_id=f"r{i}") for i in range(7)
+    ]
+    config = SpaConfig(rollout_mode="blocking", block_thresholds=THRESHOLDS)
+
+    decision = evaluate(findings, config, {}, TODAY)
+
+    assert decision.passed is True
+
+
+def test_block_thresholds_blocks_once_low_count_reaches_eight():
+    findings = [
+        _finding(severity="low", file=f"api/{i}.py", rule_id=f"r{i}") for i in range(8)
+    ]
+    config = SpaConfig(rollout_mode="blocking", block_thresholds=THRESHOLDS)
+
+    decision = evaluate(findings, config, {}, TODAY)
+
+    assert decision.passed is False
+
+
+def test_block_thresholds_ignores_suppressed_and_excepted_findings_in_the_count():
+    findings = [
+        _finding(severity="medium", file=f"api/{i}.py", rule_id=f"r{i}") for i in range(3)
+    ]
+    findings[0] = findings[0].model_copy(update={"suppressed": True})
+    config = SpaConfig(rollout_mode="blocking", block_thresholds=THRESHOLDS)
+
+    decision = evaluate(findings, config, {}, TODAY)
+
+    assert decision.passed is True
+
+
+def test_block_thresholds_takes_priority_over_fail_on_when_both_are_set():
+    # A high finding would clear a `fail_on: high` floor, but block_thresholds
+    # is what actually governs the gate once it's configured.
+    findings = [_finding(severity="high", file="api/a.py")]
+    config = SpaConfig(rollout_mode="blocking", fail_on="critical", block_thresholds=THRESHOLDS)
+
+    decision = evaluate(findings, config, {}, TODAY)
+
+    assert decision.passed is False
+
+
+def test_unset_block_thresholds_falls_back_to_fail_on_floor():
+    findings = [
+        _finding(severity="medium", file=f"api/{i}.py", rule_id=f"r{i}") for i in range(3)
+    ]
+    config = SpaConfig(rollout_mode="blocking", fail_on="high", block_thresholds=None)
+
+    decision = evaluate(findings, config, {}, TODAY)
+
+    assert decision.passed is True
+    assert decision.blocking_findings == []

@@ -4,5 +4,10 @@
 
 rollout_mode: shadow # start every new repo here; promote only once precision is measured
 fail_on: high
+block_thresholds:
+  critical: 1
+  high: 1
+  medium: 3
+  low: 8
 require_evidence: false
 exceptions_path: .spa-exceptions.json

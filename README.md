@@ -136,7 +136,8 @@ a PR shouldn't be able to loosen its own gate (`docs/DESIGN.md` §8).
 | Field              | Default                   | Meaning                                                                                                     |
 | ------------------- | ------------------------- | ------------------------------------------------------------------------------------------------------------ |
 | `rollout_mode`      | `shadow`                  | `shadow` (runs, posts nothing, writes an audit artifact only) → `advisory` (posts, never fails the job) → `blocking` (posts and gates). Promote a repo purely by editing this field — no code changes. |
-| `fail_on`           | `high`                    | Minimum severity (`critical\|high\|medium\|low`) that can block, once `rollout_mode: blocking`.             |
+| `fail_on`           | `high`                    | Minimum severity (`critical\|high\|medium\|low`) that can block, once `rollout_mode: blocking`. Ignored when `block_thresholds` is set.             |
+| `block_thresholds`  | unset                     | Opt-in alternative to `fail_on`: block once ANY severity's count of eligible findings meets/exceeds its threshold, e.g. `{critical: 1, high: 1, medium: 3, low: 8}` — 3 mediums block even though none individually clears a `high` floor. `.spa.yml`-only, no CLI flag. |
 | `require_evidence`  | `false`                   | A confirmed, blocking-eligible finding must also produce a regression test or survive an independent second-pass review, or it's downgraded to non-blocking (not dropped). |
 | `max_findings`      | unset (no cap)            | Hard cap on findings reported per run, keeping the highest-severity ones; the skip count is always logged. |
 | `exceptions_path`   | `.spa-exceptions.json`    | A JSON map of `{finding_fingerprint: {approved_by, justification, expires}}`; an approved, unexpired entry suppresses blocking for that exact finding only. |
@@ -167,12 +168,19 @@ truncation.
 A PR/MR comment `/spa <action> <finding_id> [justification]` drives the developer-facing lifecycle
 (`docs/PRD.md` FR11):
 
-- **`/spa accept <finding_id>`** — picked up by the separate, write-scoped Remediation job
-  (`spa-agent remediate`): applies the finding's SHA-bound suggested fix, or refuses and requests
-  regeneration if the branch moved since the fix was generated. On GitHub this reads the real
-  triggering comment from the Actions event payload; on GitLab it needs a small webhook-receiver of
-  your own to set `SPA_ACCEPT_FINDING_ID`/`SPA_ACCEPTING_USER` first (GitLab doesn't expose a
-  note-triggered pipeline's comment body as a predefined CI variable the way GitHub does).
+- **`/spa accept <finding_id>`**, or replying **`apply fix`** directly on a finding's inline PR
+  comment — both are picked up by the separate, write-scoped Remediation job (`spa-agent
+  remediate`): applies the finding's SHA-bound suggested fix, or refuses and requests regeneration
+  if the branch moved since the fix was generated. On GitHub this reads the real triggering comment
+  from the Actions event payload; on GitLab it needs a small webhook-receiver of your own to set
+  `SPA_ACCEPT_FINDING_ID`/`SPA_ACCEPTING_USER` first (GitLab doesn't expose a note-triggered
+  pipeline's comment body as a predefined CI variable the way GitHub does).
+
+  The fix is pushed straight to the PR branch but the review job deliberately does **not**
+  auto-re-run afterward: it recognizes its own commit (the `Spa-Finding-Id:` trailer) and skips,
+  leaving the merge gate exactly as blocked as it was. Push a new commit (an empty one works) to
+  trigger the real re-scan that actually clears it — re-running the *same* job via the platform's
+  "re-run" button reuses the identical commit and will skip again.
 - **`/spa reject <finding_id>`** / **`/spa ignore <finding_id>`** — picked up by `spa-agent
   lifecycle` (read-only; shares the Review job's `pull-requests: write` comment scope, never needs
   write credentials): records the decision to `.spa-lifecycle.json` and posts an acknowledgment.

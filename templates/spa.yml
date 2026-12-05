@@ -11,7 +11,19 @@
 rollout_mode: shadow # shadow | advisory | blocking
 
 # Minimum severity that can block a merge once rollout_mode: blocking.
+# Ignored when block_thresholds (below) is set.
 fail_on: high # critical | high | medium | low
+
+# Opt-in alternative to fail_on: block once ANY severity's count of eligible
+# findings meets/exceeds its threshold, rather than any single finding
+# clearing a floor -- e.g. 3 mediums should block even though none of them
+# individually clears a `high` floor. Remove/comment out to fall back to
+# the fail_on floor above.
+# block_thresholds:
+#   critical: 1
+#   high: 1
+#   medium: 3
+#   low: 8
 
 # When true, a confirmed, blocking-eligible finding must also produce
 # reproducible evidence (a generated regression test, or survive an

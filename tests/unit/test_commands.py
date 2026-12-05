@@ -2,9 +2,13 @@ import json
 
 from spa.remediation.commands import (
     command_from_github_event,
+    command_from_github_review_comment_event,
     command_from_gitlab_event,
+    finding_id_from_comment_body,
+    is_apply_fix_reply,
     parse_command,
 )
+from spa.report.comments import finding_marker
 
 
 def test_parse_accept_command():
@@ -84,3 +88,117 @@ def test_command_from_gitlab_event_is_always_empty():
     assert result.command is None
     assert result.user is None
     assert result.pr_number is None
+
+
+# -- "apply fix" inline-comment-reply trigger --
+
+
+def test_is_apply_fix_reply_matches_flexible_phrasing():
+    assert is_apply_fix_reply("apply fix")
+    assert is_apply_fix_reply("Apply Fix please")
+    assert is_apply_fix_reply("sure, go ahead and apply   fix")
+    assert not is_apply_fix_reply("I will fix this myself")
+    assert not is_apply_fix_reply("")
+    assert not is_apply_fix_reply(None)
+
+
+def test_finding_id_from_comment_body_reads_the_hidden_marker():
+    body = f"🔴 **CRITICAL** — SQL injection\n\n{finding_marker('abc123')}"
+    assert finding_id_from_comment_body(body) == "abc123"
+    assert finding_id_from_comment_body("no marker here") is None
+
+
+def test_review_comment_event_resolves_finding_id_embedded_directly(tmp_path, monkeypatch):
+    # Not realistic for GitHub's actual payload shape (the reply is a
+    # separate comment from the parent it marks), but exercises the
+    # marker-in-this-comment branch independent of the API-fetch fallback.
+    event = tmp_path / "event.json"
+    event.write_text(
+        json.dumps(
+            {
+                "pull_request": {"number": 9},
+                "comment": {
+                    "body": f"apply fix\n{finding_marker('abc123')}",
+                    "user": {"login": "bob"},
+                    "in_reply_to_id": None,
+                },
+            }
+        )
+    )
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+
+    result = command_from_github_review_comment_event()
+
+    assert result.command.action == "accept"
+    assert result.command.finding_id == "abc123"
+    assert result.user == "bob"
+    assert result.pr_number == 9
+
+
+def test_review_comment_event_fetches_the_parent_comment_for_the_finding_id(tmp_path, monkeypatch):
+    event = tmp_path / "event.json"
+    event.write_text(
+        json.dumps(
+            {
+                "pull_request": {"number": 9},
+                "comment": {
+                    "body": "apply fix",
+                    "user": {"login": "bob"},
+                    "in_reply_to_id": 555,
+                },
+            }
+        )
+    )
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+
+    def fetch(comment_id):
+        assert comment_id == 555
+        return f"🔴 **CRITICAL** — SQL injection\n\n{finding_marker('abc123')}"
+
+    result = command_from_github_review_comment_event(fetch_parent_body=fetch)
+
+    assert result.command.action == "accept"
+    assert result.command.finding_id == "abc123"
+
+
+def test_review_comment_event_ignores_a_reply_that_is_not_apply_fix(tmp_path, monkeypatch):
+    event = tmp_path / "event.json"
+    event.write_text(
+        json.dumps(
+            {
+                "pull_request": {"number": 9},
+                "comment": {
+                    "body": "thanks, will look into it",
+                    "user": {"login": "bob"},
+                    "in_reply_to_id": 555,
+                },
+            }
+        )
+    )
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+
+    result = command_from_github_review_comment_event(fetch_parent_body=lambda cid: "unreachable")
+
+    assert result.command is None
+
+
+def test_review_comment_event_no_command_without_a_resolvable_finding_id(tmp_path, monkeypatch):
+    event = tmp_path / "event.json"
+    event.write_text(
+        json.dumps(
+            {
+                "pull_request": {"number": 9},
+                "comment": {
+                    "body": "apply fix",
+                    "user": {"login": "bob"},
+                    "in_reply_to_id": 555,
+                },
+            }
+        )
+    )
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+
+    result = command_from_github_review_comment_event(fetch_parent_body=lambda cid: "no marker")
+
+    assert result.command is None
+    assert result.user == "bob"

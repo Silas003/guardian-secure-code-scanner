@@ -8,6 +8,7 @@ from pathlib import Path
 from spa.baseline import DEFAULT_BASELINE_FILENAME, commit_and_push_baseline
 from spa.config import load_config
 from spa.orchestrator import run_review
+from spa.repo_scan import get_head_commit_message
 from spa.report.sarif import build_sarif
 from spa.report.terminal import format_report, write_json_artifact
 from spa.sources.llm_skill_reviewer import DEFAULT_CONCURRENCY
@@ -403,6 +404,39 @@ def main() -> None:
     baseline_path = (
         Path(args.baseline_path) if args.baseline_path else repo_root / DEFAULT_BASELINE_FILENAME
     )
+
+    # "Don't auto re-run the scan, let the human do that": `spa-agent
+    # remediate` pushes its fix straight to the PR branch, which the
+    # platform's own pull_request/merge_request trigger reacts to exactly
+    # like any other push -- there's no push-side way to suppress that. So
+    # this job itself detects it's running against its own just-applied fix
+    # commit (the Spa-Finding-Id trailer patch_apply.py writes) and skips
+    # reviewing rather than silently re-evaluating.
+    #
+    # Critically this must NOT exit 0 in blocking mode: the whole point
+    # (requirement: "only after the vulnerabilities are fixed before we can
+    # pass and allow merging") is that the gate stays exactly as blocked as
+    # it was until a human actually re-runs the review and it passes for
+    # real -- skipping must never itself be what flips the check green. A
+    # human forces a real re-scan with a new commit (even an empty one);
+    # re-running this same job via the platform's "re-run" button reuses
+    # the identical commit and will skip again.
+    if mode == "diff":
+        from spa.remediation.patch_apply import is_remediation_commit
+
+        if is_remediation_commit(get_head_commit_message(repo_root)):
+            message = (
+                "ℹ️ Skipping automatic re-review: HEAD is a fix this agent just applied. "
+                "The merge gate stays exactly as it was -- push a new commit (an empty one "
+                "works) to trigger a real re-scan and clear it."
+            )
+            print(f"spa-agent: {message}")
+            if adapter is not None:
+                try:
+                    adapter.post_job_summary(message)
+                except Exception as exc:
+                    print(f"spa-agent: warning: post_job_summary failed: {exc}", file=sys.stderr)
+            sys.exit(1 if rollout_mode == "blocking" else 0)
 
     try:
         # Fork-PR safety (DESIGN.md §8): a fork PR trigger still exposes

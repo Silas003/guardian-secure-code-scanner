@@ -8,6 +8,15 @@ from spa.adapters.base import AcceptEvent, CommitResult, Patch
 TRAILER_PREFIX = "Spa-Finding"
 
 
+def is_remediation_commit(commit_message: str) -> bool:
+    """True if `commit_message` carries this tool's own Spa-Finding-Id
+    trailer -- i.e. HEAD is a fix this agent just applied and pushed. The
+    review CLI uses this to skip the automatic re-review that platform's
+    own push-triggered pipeline would otherwise run, per the "don't
+    auto-rerun, let the human do that" requirement."""
+    return f"{TRAILER_PREFIX}-Id:" in commit_message
+
+
 def build_commit_trailer(finding_id: str, version: str, accepting_user: str) -> str:
     """The audit record for a remediation action (DESIGN.md §2.9 step 4,
     PRD.md FR14): finding fingerprint, skill/model version, accepting user."""

@@ -24,6 +24,12 @@ class SpaConfig(BaseModel):
 
     rollout_mode: RolloutMode = "shadow"
     fail_on: Severity = "high"
+    # Opt-in alternative to `fail_on`: block when ANY severity's count of
+    # eligible findings meets/exceeds its threshold (e.g. {"critical": 1,
+    # "high": 1, "medium": 3, "low": 8}), instead of any single finding
+    # clearing a floor. None (the default) keeps the `fail_on`-floor
+    # behavior unchanged for repos that haven't opted in.
+    block_thresholds: dict[Severity, int] | None = None
     require_evidence: bool = False
     max_findings: int | None = None
     exceptions_path: str = DEFAULT_EXCEPTIONS_FILENAME

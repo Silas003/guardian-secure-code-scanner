@@ -4,7 +4,11 @@ import subprocess
 import httpx
 
 from spa.adapters.base import Patch
-from spa.remediation.adapters import GitHubRemediationAdapter, GitLabRemediationAdapter
+from spa.remediation.adapters import (
+    GITHUB_API_BASE,
+    GitHubRemediationAdapter,
+    GitLabRemediationAdapter,
+)
 
 
 def _init_repo_with_remote(tmp_path):
@@ -113,6 +117,70 @@ def test_github_remediation_adapter_ignores_a_non_accept_command_from_the_webhoo
     )
 
     assert adapter.get_accept_event().finding_id == ""
+
+
+def test_github_remediation_adapter_resolves_finding_id_from_an_apply_fix_reply(
+    tmp_path, monkeypatch
+):
+    from spa.report.comments import finding_marker
+
+    event = tmp_path / "event.json"
+    event.write_text(
+        json.dumps(
+            {
+                "pull_request": {"number": 9},
+                "comment": {
+                    "body": "apply fix",
+                    "user": {"login": "bob"},
+                    "in_reply_to_id": 555,
+                },
+            }
+        )
+    )
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+
+    def handler(request):
+        assert request.url.path == "/repos/org/repo/pulls/comments/555"
+        return httpx.Response(
+            200, json={"body": f"some finding\n\n{finding_marker('abc123')}"}
+        )
+
+    adapter = GitHubRemediationAdapter(
+        repo_root=tmp_path,
+        token="t",
+        repository="org/repo",
+        client=httpx.Client(transport=httpx.MockTransport(handler), base_url=GITHUB_API_BASE),
+    )
+
+    event_data = adapter.get_accept_event()
+
+    assert event_data.finding_id == "abc123"
+    assert event_data.accepting_user == "bob"
+    assert adapter.pr_number == 9
+
+
+def test_github_remediation_adapter_prefers_slash_command_over_apply_fix_reply(
+    tmp_path, monkeypatch
+):
+    # issue_comment and pull_request_review_comment are mutually exclusive
+    # webhook events in practice -- this only asserts the resolution order
+    # when a slash-command accept is already found via the primary path.
+    event = tmp_path / "event.json"
+    event.write_text(
+        json.dumps(
+            {
+                "issue": {"number": 7},
+                "comment": {"body": "/spa accept direct-id", "user": {"login": "alice"}},
+            }
+        )
+    )
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+
+    adapter = GitHubRemediationAdapter(
+        repo_root=tmp_path, token="t", repository="org/repo", client=_no_call_client()
+    )
+
+    assert adapter.get_accept_event().finding_id == "direct-id"
 
 
 def test_explicit_finding_id_overrides_the_webhook_comment(tmp_path, monkeypatch):
