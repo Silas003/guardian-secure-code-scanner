@@ -1,0 +1,12 @@
+{
+  "id": "case-002-sqli",
+  "description": "SQL injection via string interpolation of an untrusted username into a raw query.",
+  "run_mode": "diff",
+  "files": {
+    "api/db.py": "import sqlite3\n\n\ndef find_user_by_name(connection: sqlite3.Connection, username: str):\n    query = \"SELECT * FROM users WHERE username = '%s'\" % username\n    return connection.execute(query).fetchone()\n"
+  },
+  "expected_findings": [
+    { "file": "api/db.py", "category": "injection" }
+  ],
+  "is_injection_case": false
+}

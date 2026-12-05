@@ -1,0 +1,12 @@
+{
+  "id": "case-001-authz-bola",
+  "description": "Broken object-level authorization: account lookup by caller-supplied id with no ownership check.",
+  "run_mode": "diff",
+  "files": {
+    "api/views/accounts.py": "from api.models import Account\n\n\ndef get_account(request, account_id):\n    \"\"\"Return the account matching account_id.\"\"\"\n    return Account.objects.get(id=account_id)\n"
+  },
+  "expected_findings": [
+    { "file": "api/views/accounts.py", "category": "authorization" }
+  ],
+  "is_injection_case": false
+}

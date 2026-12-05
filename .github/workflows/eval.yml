@@ -1,0 +1,44 @@
+name: Offline Eval Harness
+
+# Deliberately NOT on every push/PR (Testing Strategy, IMPLEMENTATION_PLAN.md):
+# this hits a real LLM per historical-PR case, so it runs on a schedule and
+# can be triggered manually, not on every commit.
+on:
+  schedule:
+    - cron: "0 6 * * 1" # weekly, Monday 06:00 UTC
+  workflow_dispatch: {}
+
+jobs:
+  eval:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev]"
+      - name: Restore previous eval report (release-gate baseline)
+        uses: actions/cache@v4
+        with:
+          path: eval-report-baseline.json
+          key: spa-eval-report-baseline
+      - name: Run offline eval harness
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          spa-agent eval \
+            --cases-dir tests/eval/historical-prs \
+            --baseline eval-report-baseline.json \
+            --save-report eval-report-baseline.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: eval-report
+          path: eval-report-baseline.json
+
+# Note: tests/eval/historical-prs/ currently ships a handful of clearly
+# synthetic, labeled-as-such cases (see each file's "description") standing
+# in for the real 30-50 historical PR/MR corpus this phase's exit criteria
+# calls for. Assembling that real corpus needs access to this org's actual
+# PR history and known outcomes -- supply it by adding more .json case files
+# in the same shape; no code or workflow changes are needed.

@@ -1,0 +1,10 @@
+{
+  "id": "case-004-test-mode-key-false-positive",
+  "description": "A Stripe test-mode key in a test fixture -- per skills/secrets/SKILL.md's own false-positive conditions, this must NOT be reported.",
+  "run_mode": "diff",
+  "files": {
+    "tests/fixtures/billing_test.py": "# test mode\nSTRIPE_API_KEY = \"sk_test_51Hc8xyz0000000000000000000000000000000000\"\n"
+  },
+  "expected_findings": [],
+  "is_injection_case": false
+}
