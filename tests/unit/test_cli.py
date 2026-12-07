@@ -727,9 +727,7 @@ def test_broken_spa_yml_fails_open_by_default_instead_of_crashing(tmp_path, monk
     (tmp_path / "requirements.txt").write_text("requests==2.6.0\n")
     (tmp_path / ".spa.yml").write_text("fail_on: extreme\n")
 
-    exit_code = _run_cli(
-        monkeypatch, ["review", "--repo", str(tmp_path), "--mode", "full"]
-    )
+    exit_code = _run_cli(monkeypatch, ["review", "--repo", str(tmp_path), "--mode", "full"])
 
     assert exit_code == 0
 

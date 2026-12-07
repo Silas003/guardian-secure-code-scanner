@@ -30,7 +30,7 @@ def format_report(
     `rollout_mode` is only used to make the final status line legible: in
     shadow/advisory mode `passed` is always true regardless of findings
     (DESIGN.md §2.7), so "PASS (9 blocking finding(s))" on its own reads
-    like a contradiction rather than "nothing's enforced yet.\""""
+    like a contradiction rather than "nothing's enforced yet.\" """
     reset = RESET if color else ""
     lines: list[str] = []
     lines.append(f"Security Pipeline Agent — reviewed {run.file_count} file(s) in {repo_root}")

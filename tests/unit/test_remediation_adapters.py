@@ -141,9 +141,7 @@ def test_github_remediation_adapter_resolves_finding_id_from_an_apply_fix_reply(
 
     def handler(request):
         assert request.url.path == "/repos/org/repo/pulls/comments/555"
-        return httpx.Response(
-            200, json={"body": f"some finding\n\n{finding_marker('abc123')}"}
-        )
+        return httpx.Response(200, json={"body": f"some finding\n\n{finding_marker('abc123')}"})
 
     adapter = GitHubRemediationAdapter(
         repo_root=tmp_path,

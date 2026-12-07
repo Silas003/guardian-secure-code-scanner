@@ -152,9 +152,7 @@ def test_block_thresholds_blocks_on_a_single_high():
 
 
 def test_block_thresholds_does_not_block_below_the_medium_count():
-    findings = [
-        _finding(severity="medium", file=f"api/{i}.py", rule_id=f"r{i}") for i in range(2)
-    ]
+    findings = [_finding(severity="medium", file=f"api/{i}.py", rule_id=f"r{i}") for i in range(2)]
     config = SpaConfig(rollout_mode="blocking", block_thresholds=THRESHOLDS)
 
     decision = evaluate(findings, config, {}, TODAY)
@@ -164,9 +162,7 @@ def test_block_thresholds_does_not_block_below_the_medium_count():
 
 
 def test_block_thresholds_blocks_once_medium_count_reaches_three():
-    findings = [
-        _finding(severity="medium", file=f"api/{i}.py", rule_id=f"r{i}") for i in range(3)
-    ]
+    findings = [_finding(severity="medium", file=f"api/{i}.py", rule_id=f"r{i}") for i in range(3)]
     config = SpaConfig(rollout_mode="blocking", block_thresholds=THRESHOLDS)
 
     decision = evaluate(findings, config, {}, TODAY)
@@ -176,9 +172,7 @@ def test_block_thresholds_blocks_once_medium_count_reaches_three():
 
 
 def test_block_thresholds_does_not_block_below_the_low_count():
-    findings = [
-        _finding(severity="low", file=f"api/{i}.py", rule_id=f"r{i}") for i in range(7)
-    ]
+    findings = [_finding(severity="low", file=f"api/{i}.py", rule_id=f"r{i}") for i in range(7)]
     config = SpaConfig(rollout_mode="blocking", block_thresholds=THRESHOLDS)
 
     decision = evaluate(findings, config, {}, TODAY)
@@ -187,9 +181,7 @@ def test_block_thresholds_does_not_block_below_the_low_count():
 
 
 def test_block_thresholds_blocks_once_low_count_reaches_eight():
-    findings = [
-        _finding(severity="low", file=f"api/{i}.py", rule_id=f"r{i}") for i in range(8)
-    ]
+    findings = [_finding(severity="low", file=f"api/{i}.py", rule_id=f"r{i}") for i in range(8)]
     config = SpaConfig(rollout_mode="blocking", block_thresholds=THRESHOLDS)
 
     decision = evaluate(findings, config, {}, TODAY)
@@ -198,9 +190,7 @@ def test_block_thresholds_blocks_once_low_count_reaches_eight():
 
 
 def test_block_thresholds_ignores_suppressed_and_excepted_findings_in_the_count():
-    findings = [
-        _finding(severity="medium", file=f"api/{i}.py", rule_id=f"r{i}") for i in range(3)
-    ]
+    findings = [_finding(severity="medium", file=f"api/{i}.py", rule_id=f"r{i}") for i in range(3)]
     findings[0] = findings[0].model_copy(update={"suppressed": True})
     config = SpaConfig(rollout_mode="blocking", block_thresholds=THRESHOLDS)
 
@@ -221,9 +211,7 @@ def test_block_thresholds_takes_priority_over_fail_on_when_both_are_set():
 
 
 def test_unset_block_thresholds_falls_back_to_fail_on_floor():
-    findings = [
-        _finding(severity="medium", file=f"api/{i}.py", rule_id=f"r{i}") for i in range(3)
-    ]
+    findings = [_finding(severity="medium", file=f"api/{i}.py", rule_id=f"r{i}") for i in range(3)]
     config = SpaConfig(rollout_mode="blocking", fail_on="high", block_thresholds=None)
 
     decision = evaluate(findings, config, {}, TODAY)
