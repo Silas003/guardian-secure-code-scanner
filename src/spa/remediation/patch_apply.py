@@ -40,7 +40,11 @@ def apply_and_commit(
     the adapter's job (DESIGN.md §2.9: the commit mechanism is shared, but
     where it gets pushed is platform-specific)."""
     patch_file = repo_root / ".spa-pending.patch"
-    patch_file.write_text(patch.diff_text)
+    # `git apply` can reject an otherwise-valid patch with "corrupt patch at
+    # line N" (N = the last line) when the text doesn't end in a newline --
+    # confirmed via a real LLM-generated diff missing its trailing "\n".
+    diff_text = patch.diff_text if patch.diff_text.endswith("\n") else patch.diff_text + "\n"
+    patch_file.write_text(diff_text)
     try:
         result = subprocess.run(
             ["git", "apply", "--whitespace=nowarn", str(patch_file)],
