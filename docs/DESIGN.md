@@ -1,7 +1,9 @@
 # Design Doc — Security Pipeline Agent (AI Security Gate)
 
 **Status:** Draft v0.2 — revised per `PRD.md` §0
-**Companion to:** `PRD.md`, `IMPLEMENTATION_PLAN.md`
+**Companion to:** `PRD.md`, `IMPLEMENTATION_PLAN.md`, `DISTRIBUTION.md`
+(how consumers actually install and call this — informed by a real
+end-to-end validation, not just this doc's §7 sketches)
 **Last updated:** 2026-12-03
 
 ## 1. Architecture Overview

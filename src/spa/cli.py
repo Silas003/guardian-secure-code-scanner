@@ -124,12 +124,6 @@ def _add_review_parser(subparsers: argparse._SubParsersAction) -> None:
         help="Path to the exception list (default: <repo>/.spa-exceptions.json per .spa.yml)",
     )
     parser.add_argument(
-        "--patch-store",
-        default=None,
-        help="Optional path to persist each confirmed finding's suggested_fix as a SHA-bound "
-        "pending patch, for a later `spa-agent remediate` run to pick up on Accept",
-    )
-    parser.add_argument(
         "--timeout-seconds",
         type=float,
         default=None,
@@ -154,16 +148,9 @@ def _add_remediate_parser(subparsers: argparse._SubParsersAction) -> None:
     parser.add_argument("--repo", default=".", help="Path to the checked-out repo/branch")
     parser.add_argument("--platform", choices=["github", "gitlab"], required=True)
     parser.add_argument("--branch", required=True, help="Branch to push the committed fix to")
-    parser.add_argument(
-        "--patch-store",
-        default=None,
-        help="Path to the pending-patches file written by the review job "
-        "(default: <repo>/.spa-patches.json)",
-    )
 
 
 def _run_remediate(args: argparse.Namespace) -> None:
-    from spa.remediation.patch_store import DEFAULT_PATCH_STORE_FILENAME, load_patch
     from spa.remediation.sha_binding import is_patch_current
 
     repo_root = Path(args.repo).resolve()
@@ -181,10 +168,10 @@ def _run_remediate(args: argparse.Namespace) -> None:
         print("spa-agent: error: no finding id for this Accept event", file=sys.stderr)
         sys.exit(2)
 
-    patch_store_path = (
-        Path(args.patch_store) if args.patch_store else repo_root / DEFAULT_PATCH_STORE_FILENAME
-    )
-    patch = load_patch(accept_event.finding_id, patch_store_path)
+    # Decoded straight from the PR/MR comment thread itself -- never a
+    # separate CI artifact a different, independently-triggered job would
+    # have to go find and download (report/comments.finding_marker).
+    patch = adapter.get_patch()
     if patch is None:
         print(
             f"spa-agent: error: no pending patch found for finding {accept_event.finding_id}",
@@ -524,7 +511,6 @@ def main() -> None:
             ),
             rollout_mode=rollout_mode,
             exceptions_path=exceptions_path,
-            patch_store_path=Path(args.patch_store) if args.patch_store else None,
             timeout_seconds=args.timeout_seconds,
             max_total_tokens=args.max_total_tokens,
         )

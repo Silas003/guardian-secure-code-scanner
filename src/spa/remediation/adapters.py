@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -12,6 +14,7 @@ from spa.remediation.commands import (
     command_from_github_review_comment_event,
 )
 from spa.remediation.patch_apply import apply_and_commit
+from spa.report.comments import decode_patch_marker
 
 GITHUB_API_BASE = "https://api.github.com"
 DEFAULT_GITLAB_API_BASE = "https://gitlab.com/api/v4"
@@ -71,6 +74,11 @@ class GitHubRemediationAdapter:
             finding_id or event_finding_id or os.environ.get("SPA_ACCEPT_FINDING_ID", "")
         )
         self.pr_number = pr_number or event.pr_number or os.environ.get("SPA_ACCEPT_PR_NUMBER")
+        # Set only for an "apply fix" reply, which decodes the patch
+        # straight from its parent comment's marker (commands.py). A typed
+        # `/spa accept <id>` has no patch of its own -- get_patch() falls
+        # back to searching the PR's comments by id in that case.
+        self._patch = event.patch
 
     def _fetch_comment_body(self, comment_id: int) -> str | None:
         """Looks up an inline review comment's body by id -- needed to
@@ -85,6 +93,34 @@ class GitHubRemediationAdapter:
         return AcceptEvent(
             finding_id=self.finding_id, accepting_user=self.accepting_user, head_sha=self.head_sha
         )
+
+    def get_patch(self) -> Patch | None:
+        """The patch to apply, decoded entirely from the PR's own comment
+        thread -- never a separate CI artifact a different, independently-
+        triggered job would have to go find and download. An "apply fix"
+        reply already resolved this at __init__ time (it decodes the
+        parent comment's marker to get the finding id in the first place);
+        a typed `/spa accept <id>` only has the id, so this searches the
+        PR's review comments for the one whose marker matches it."""
+        if self._patch is not None:
+            return self._patch
+        if not self.finding_id or self.pr_number is None:
+            return None
+        response = self._client.get(f"/repos/{self.repository}/pulls/{self.pr_number}/comments")
+        if response.status_code != 200:
+            return None
+        for comment in response.json():
+            data = decode_patch_marker(comment.get("body", ""))
+            if data and data.get("id") == self.finding_id:
+                try:
+                    return Patch(
+                        finding_id=self.finding_id,
+                        target_sha=data["target_sha"],
+                        diff_text=data["diff_text"],
+                    )
+                except KeyError:
+                    return None
+        return None
 
     def commit_patch(self, patch: Patch, branch: str) -> CommitResult:
         result = apply_and_commit(self.repo_root, patch, self.get_accept_event())
@@ -150,6 +186,25 @@ class GitLabRemediationAdapter:
         return AcceptEvent(
             finding_id=self.finding_id, accepting_user=self.accepting_user, head_sha=self.head_sha
         )
+
+    def get_patch(self) -> Patch | None:
+        """Same encoding as the GitHub marker (`report/comments.finding_marker`)
+        -- the webhook-receiver this adapter depends on (see class docstring)
+        can set this directly from whatever it decodes out of the note body,
+        rather than this codebase needing its own GitLab-specific CI-artifact
+        patch store."""
+        raw = os.environ.get("SPA_ACCEPT_PATCH")
+        if not raw:
+            return None
+        try:
+            data = json.loads(base64.b64decode(raw).decode("utf-8"))
+            return Patch(
+                finding_id=self.finding_id,
+                target_sha=data["target_sha"],
+                diff_text=data["diff_text"],
+            )
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError, KeyError):
+            return None
 
     def commit_patch(self, patch: Patch, branch: str) -> CommitResult:
         result = apply_and_commit(self.repo_root, patch, self.get_accept_event())

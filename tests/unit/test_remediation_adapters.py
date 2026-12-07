@@ -120,6 +120,26 @@ def test_github_remediation_adapter_ignores_a_non_accept_command_from_the_webhoo
     assert adapter.get_accept_event().finding_id == ""
 
 
+def _finding_with_fix(finding_id="abc123", diff_text="--- a\n+++ b\n"):
+    from spa.finding import Finding
+
+    finding = Finding.create(
+        scanner="llm_skill_review",
+        skill="injection",
+        rule_id="r",
+        severity="critical",
+        file="api/db.py",
+        line_start=5,
+        line_end=5,
+        message="m",
+        code_snippet="c",
+        run_mode="diff",
+    ).model_copy(update={"id": finding_id})
+    return finding.model_copy(
+        update={"triage": finding.triage.model_copy(update={"suggested_fix": diff_text})}
+    )
+
+
 def test_github_remediation_adapter_resolves_finding_id_from_an_apply_fix_reply(
     tmp_path, monkeypatch
 ):
@@ -142,7 +162,8 @@ def test_github_remediation_adapter_resolves_finding_id_from_an_apply_fix_reply(
 
     def handler(request):
         assert request.url.path == "/repos/org/repo/pulls/comments/555"
-        return httpx.Response(200, json={"body": f"some finding\n\n{finding_marker('abc123')}"})
+        marker = finding_marker(_finding_with_fix(), "sha1")
+        return httpx.Response(200, json={"body": f"some finding\n\n{marker}"})
 
     adapter = GitHubRemediationAdapter(
         repo_root=tmp_path,
@@ -156,6 +177,59 @@ def test_github_remediation_adapter_resolves_finding_id_from_an_apply_fix_reply(
     assert event_data.finding_id == "abc123"
     assert event_data.accepting_user == "bob"
     assert adapter.pr_number == 9
+
+    patch = adapter.get_patch()
+    assert patch.target_sha == "sha1"
+    assert patch.diff_text == "--- a\n+++ b\n"
+
+
+def test_github_remediation_adapter_get_patch_searches_comments_for_a_slash_command_accept(
+    tmp_path, monkeypatch
+):
+    from spa.report.comments import finding_marker
+
+    # A typed `/spa accept <id>` only carries the id, not a patch -- unlike
+    # an "apply fix" reply, which already resolved one from its parent
+    # comment at __init__ time. get_patch() has to go find the comment
+    # whose marker matches the given id itself.
+    event = tmp_path / "event.json"
+    event.write_text(
+        json.dumps(
+            {
+                "issue": {"number": 9},
+                "comment": {"body": "/spa accept abc123", "user": {"login": "alice"}},
+            }
+        )
+    )
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+
+    def handler(request):
+        assert request.url.path == "/repos/org/repo/pulls/9/comments"
+        other = finding_marker(_finding_with_fix("other-id", "--- x\n+++ y\n"), "sha0")
+        mine = finding_marker(_finding_with_fix("abc123", "--- a\n+++ b\n"), "sha1")
+        return httpx.Response(
+            200, json=[{"body": f"finding one\n{other}"}, {"body": f"finding two\n{mine}"}]
+        )
+
+    adapter = GitHubRemediationAdapter(
+        repo_root=tmp_path,
+        token="t",
+        repository="org/repo",
+        client=httpx.Client(transport=httpx.MockTransport(handler), base_url=GITHUB_API_BASE),
+    )
+
+    patch = adapter.get_patch()
+
+    assert patch.finding_id == "abc123"
+    assert patch.target_sha == "sha1"
+    assert patch.diff_text == "--- a\n+++ b\n"
+
+
+def test_github_remediation_adapter_get_patch_returns_none_without_a_finding_id(tmp_path):
+    adapter = GitHubRemediationAdapter(
+        repo_root=tmp_path, token="t", repository="org/repo", client=_no_call_client()
+    )
+    assert adapter.get_patch() is None
 
 
 def test_github_remediation_adapter_prefers_slash_command_over_apply_fix_reply(

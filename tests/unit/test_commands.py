@@ -1,14 +1,32 @@
 import json
 
+from spa.finding import Finding
 from spa.remediation.commands import (
     command_from_github_event,
     command_from_github_review_comment_event,
     command_from_gitlab_event,
-    finding_id_from_comment_body,
     is_apply_fix_reply,
     parse_command,
 )
-from spa.report.comments import finding_marker
+from spa.report.comments import decode_patch_marker, finding_marker
+
+
+def _finding_with_fix(finding_id="abc123", diff_text="--- a\n+++ b\n"):
+    finding = Finding.create(
+        scanner="llm_skill_review",
+        skill="injection",
+        rule_id="r",
+        severity="critical",
+        file="api/db.py",
+        line_start=5,
+        line_end=5,
+        message="m",
+        code_snippet="c",
+        run_mode="diff",
+    ).model_copy(update={"id": finding_id})
+    return finding.model_copy(
+        update={"triage": finding.triage.model_copy(update={"suggested_fix": diff_text})}
+    )
 
 
 def test_parse_accept_command():
@@ -102,23 +120,24 @@ def test_is_apply_fix_reply_matches_flexible_phrasing():
     assert not is_apply_fix_reply(None)
 
 
-def test_finding_id_from_comment_body_reads_the_hidden_marker():
-    body = f"🔴 **CRITICAL** — SQL injection\n\n{finding_marker('abc123')}"
-    assert finding_id_from_comment_body(body) == "abc123"
-    assert finding_id_from_comment_body("no marker here") is None
+def test_decode_patch_marker_reads_the_hidden_marker():
+    body = f"🔴 **CRITICAL** — SQL injection\n\n{finding_marker(_finding_with_fix(), 'sha1')}"
+    assert decode_patch_marker(body)["id"] == "abc123"
+    assert decode_patch_marker("no marker here") is None
 
 
 def test_review_comment_event_resolves_finding_id_embedded_directly(tmp_path, monkeypatch):
     # Not realistic for GitHub's actual payload shape (the reply is a
     # separate comment from the parent it marks), but exercises the
     # marker-in-this-comment branch independent of the API-fetch fallback.
+    marker = finding_marker(_finding_with_fix(), "sha1")
     event = tmp_path / "event.json"
     event.write_text(
         json.dumps(
             {
                 "pull_request": {"number": 9},
                 "comment": {
-                    "body": f"apply fix\n{finding_marker('abc123')}",
+                    "body": f"apply fix\n{marker}",
                     "user": {"login": "bob"},
                     "in_reply_to_id": None,
                 },
@@ -133,6 +152,8 @@ def test_review_comment_event_resolves_finding_id_embedded_directly(tmp_path, mo
     assert result.command.finding_id == "abc123"
     assert result.user == "bob"
     assert result.pr_number == 9
+    assert result.patch.target_sha == "sha1"
+    assert result.patch.diff_text == "--- a\n+++ b\n"
 
 
 def test_review_comment_event_fetches_the_parent_comment_for_the_finding_id(tmp_path, monkeypatch):
@@ -153,12 +174,14 @@ def test_review_comment_event_fetches_the_parent_comment_for_the_finding_id(tmp_
 
     def fetch(comment_id):
         assert comment_id == 555
-        return f"🔴 **CRITICAL** — SQL injection\n\n{finding_marker('abc123')}"
+        marker = finding_marker(_finding_with_fix(), "sha1")
+        return f"🔴 **CRITICAL** — SQL injection\n\n{marker}"
 
     result = command_from_github_review_comment_event(fetch_parent_body=fetch)
 
     assert result.command.action == "accept"
     assert result.command.finding_id == "abc123"
+    assert result.patch.target_sha == "sha1"
 
 
 def test_review_comment_event_ignores_a_reply_that_is_not_apply_fix(tmp_path, monkeypatch):

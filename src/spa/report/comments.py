@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import json
 import re
 
 from spa.finding import Finding, PolicyDecision
@@ -8,6 +10,7 @@ SUMMARY_MARKER = "<!-- spa-agent:summary -->"
 SEVERITY_EMOJI = {"critical": "🔴", "high": "🟠", "medium": "🟡", "low": "🔵"}
 
 _CWE_NUMBER_RE = re.compile(r"(\d+)")
+_PATCH_MARKER_RE = re.compile(r"<!--\s*spa-agent:patch:(\S+?)\s*-->")
 
 
 def cwe_link(cwe: str | None) -> str:
@@ -81,15 +84,42 @@ def build_summary_comment(
 _SEVERITY_RANK = {"critical": 3, "high": 2, "medium": 1, "low": 0}
 
 
-def finding_marker(finding_id: str) -> str:
-    """A hidden marker embedded in every inline comment so a later reply
-    (e.g. "apply fix") can be traced back to the exact finding it replied
-    to -- GitHub/GitLab only give a reply's `in_reply_to_id`, not the parent
-    comment's text, so that lookup always starts from this marker."""
-    return f"<!-- spa-agent:finding:{finding_id} -->"
+def finding_marker(finding: Finding, head_sha: str) -> str:
+    """A hidden marker embedded in every inline comment carrying the full
+    patch record (id, file, target sha, diff) -- not just a pointer to the
+    finding. GitHub/GitLab comments already persist indefinitely and
+    natively, so a later "apply fix" reply (which only gets `in_reply_to_id`,
+    not the parent's text, until fetched) can decode everything it needs to
+    apply the fix straight from the comment thread itself, with no separate
+    CI-artifact-based patch store a later, independently-triggered
+    remediate run would otherwise have to go find and download -- the
+    previous design, and the source of most of its fragility."""
+    payload = {
+        "id": finding.id,
+        "file": finding.file,
+        "target_sha": head_sha,
+        "diff_text": finding.triage.suggested_fix,
+    }
+    encoded = base64.b64encode(json.dumps(payload).encode("utf-8")).decode("ascii")
+    return f"<!-- spa-agent:patch:{encoded} -->"
 
 
-def build_inline_comment(finding: Finding) -> str:
+def decode_patch_marker(comment_body: str) -> dict | None:
+    """The inverse of `finding_marker`: pulls the embedded patch payload
+    back out of a comment body, or None if there's no marker or it doesn't
+    decode cleanly (e.g. a human-authored comment that happens to contain
+    an HTML comment of their own)."""
+    match = _PATCH_MARKER_RE.search(comment_body or "")
+    if not match:
+        return None
+    try:
+        data = json.loads(base64.b64decode(match.group(1)).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def build_inline_comment(finding: Finding, head_sha: str) -> str:
     """Body for a single deduplicated inline comment on the exact flagged
     line (DESIGN.md §2.8)."""
     emoji = SEVERITY_EMOJI.get(finding.severity, "")
@@ -110,5 +140,5 @@ def build_inline_comment(finding: Finding) -> str:
             "\n_Reply **apply fix** to this comment to have the suggested fix applied to this "
             "PR automatically (the merge gate stays blocked until a new commit re-verifies it)._"
         )
-    lines.append(finding_marker(finding.id))
+    lines.append(finding_marker(finding, head_sha))
     return "\n".join(lines)

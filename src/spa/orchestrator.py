@@ -16,7 +16,6 @@ from spa.normalize.trivy import normalize_trivy_findings
 from spa.policy.engine import SEVERITY_ORDER
 from spa.policy.engine import evaluate as evaluate_policy
 from spa.policy.exceptions import load_exceptions
-from spa.remediation.patch_store import save_pending_patches
 from spa.repo_scan import (
     collect_git_tracked_files,
     get_changed_files,
@@ -95,7 +94,6 @@ def run_review(
     max_findings: int | None = None,
     rollout_mode: str = "blocking",
     exceptions_path: Path | None = None,
-    patch_store_path: Path | None = None,
     timeout_seconds: float | None = None,
     max_total_tokens: int | None = None,
 ) -> ReviewRun:
@@ -216,12 +214,6 @@ def run_review(
             write_sarif(findings, sarif_path, scanners=scanners)
         except OSError as exc:
             _warn_artifact_write_failed(on_progress, "SARIF", exc)
-
-    if patch_store_path is not None:
-        try:
-            save_pending_patches(findings, head_sha, patch_store_path)
-        except OSError as exc:
-            _warn_artifact_write_failed(on_progress, "patch store", exc)
 
     config = SpaConfig(
         rollout_mode=rollout_mode,

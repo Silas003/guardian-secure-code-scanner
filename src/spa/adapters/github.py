@@ -106,7 +106,8 @@ class GitHubAdapter:
         if not inline:
             return
         comments = [
-            {"path": f.file, "line": f.line_end, "body": build_inline_comment(f)} for f in inline
+            {"path": f.file, "line": f.line_end, "body": build_inline_comment(f, self.sha)}
+            for f in inline
         ]
         self._client.post(
             f"/repos/{self.repository}/pulls/{self.pr_number}/reviews",
