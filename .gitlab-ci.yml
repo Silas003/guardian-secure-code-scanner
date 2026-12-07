@@ -78,6 +78,11 @@ publish_image:
   rules:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
   before_script:
+    # `apk add aws-cli` alone can crash at runtime with "Error relocating
+    # ...pyexpat...symbol not found" -- a known Alpine packaging skew
+    # between aws-cli's bundled Python build and the currently-indexed
+    # libexpat. Upgrading first keeps every package on a consistent set.
+    - apk update && apk upgrade --no-cache
     - apk add --no-cache aws-cli curl bash
   script:
     - export AWS_DEFAULT_REGION="$AWS_REGION"
