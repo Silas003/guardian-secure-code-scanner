@@ -68,14 +68,14 @@ publish_image:
   services:
     - docker:24-dind
   variables:
-    # GitLab's documented TLS dind setup: DOCKER_TLS_CERTDIR alone isn't
-    # enough -- the client also needs to be told to actually use TLS and
-    # where its certs live, or it falls back to the plain (nonexistent)
-    # tcp://docker:2375 endpoint.
-    DOCKER_HOST: tcp://docker:2376
-    DOCKER_TLS_CERTDIR: "/certs"
-    DOCKER_TLS_VERIFY: "1"
-    DOCKER_CERT_PATH: "/certs/client"
+    # TLS dind (DOCKER_TLS_CERTDIR set) relies on GitLab Runner
+    # auto-sharing a /certs volume between this job and its dind sidecar
+    # -- unreliable on a self-managed/locally-registered runner. Disabling
+    # it is GitLab's own documented alternative: the dind daemon here is
+    # only reachable within this one job's private, ephemeral network
+    # anyway, so there's no real exposure from skipping TLS to it.
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""
   # Keyless cosign signing via GitLab's own OIDC ID token (the GitLab
   # equivalent of GitHub's `id-token: write` + Sigstore/Fulcio/Rekor) --
   # still no long-lived signing key to leak or rotate.
