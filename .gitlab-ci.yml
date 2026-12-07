@@ -39,6 +39,11 @@ lint_test:
   stage: test
   image: python:3.12
   tags: [local-mac]
+  # Skip the classic stage gate: Auto-DevOps's own untagged `build` job
+  # (stage: build, ahead of us) has no runner willing to accept it now
+  # that ours is tag-restricted, and would otherwise block every job in
+  # every later stage forever.
+  needs: []
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
@@ -56,6 +61,7 @@ eval:
   stage: eval
   image: python:3.12
   tags: [local-mac]
+  needs: []
   rules:
     - if: '$CI_PIPELINE_SOURCE == "schedule"'
     - if: '$CI_PIPELINE_SOURCE == "web"'
@@ -89,6 +95,7 @@ publish_image:
   stage: release
   image: docker:24
   tags: [local-mac]
+  needs: []
   services:
     - docker:24-dind
   variables:
