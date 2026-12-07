@@ -31,7 +31,7 @@ commentary before or after it. It must match exactly this shape:
       "message": "one-line summary",
       "rationale": "why this is a vulnerability",
       "code_snippet": "the vulnerable code",
-      "suggested_fix": "concrete fix",
+      "suggested_fix": "--- a/f.py\\n+++ b/f.py\\n@@ -9,3 +9,3 @@\\n ctx\\n-old\\n+new\\n ctx",
       "confidence": 0.8
     }}
   ]
@@ -40,6 +40,13 @@ commentary before or after it. It must match exactly this shape:
 "severity" must be exactly one of: critical, high, medium, low.
 "skill" must be exactly one of: {skill_names}.
 "cwe" must be the matching CWE ID (e.g. "CWE-89"); never leave it blank.
+"suggested_fix" must be a valid unified diff that `git apply` can apply directly from the
+repository root against the file as currently shown -- not prose advice. Use real
+"diff --git a/<path> b/<path>", "---"/"+++", and "@@ -start,count +start,count @@" headers with
+the exact file path, include 2-3 lines of unchanged context around each change exactly as they
+appear in the content shown, and prefix unchanged/added/removed lines with " "/"+"/"-"
+respectively. Only derive it from content actually shown; if you cannot produce a diff that
+would cleanly apply, use an empty string.
 If there are no findings, respond with {{"findings": []}}.
 """
 

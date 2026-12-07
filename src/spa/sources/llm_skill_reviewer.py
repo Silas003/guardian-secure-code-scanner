@@ -33,6 +33,24 @@ def _coerce_int(value: object, default: int) -> int:
         return default
 
 
+def _clean_suggested_fix(value: object) -> str | None:
+    """suggested_fix is meant to be a raw unified diff (prompts.py), applied
+    directly via `git apply` -- strips a markdown code fence if the model
+    wrapped it in one anyway, so a cosmetic formatting slip doesn't turn an
+    otherwise-valid diff into a parse failure."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    return text or None
+
+
 def _chunk_files(
     files: list[str], content_by_file: dict[str, str], max_chars: int
 ) -> list[list[str]]:
@@ -222,7 +240,7 @@ def run_skill_based_review(
                             verdict="confirmed",
                             confidence=confidence,
                             rationale=str(raw.get("rationale", "")),
-                            suggested_fix=raw.get("suggested_fix"),
+                            suggested_fix=_clean_suggested_fix(raw.get("suggested_fix")),
                         )
                     }
                 )

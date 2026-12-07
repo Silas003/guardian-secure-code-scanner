@@ -35,7 +35,18 @@ def build_findings_schema(skill_names: list[str]) -> dict:
                         "message": {"type": "string"},
                         "rationale": {"type": "string"},
                         "code_snippet": {"type": "string"},
-                        "suggested_fix": {"type": "string"},
+                        "suggested_fix": {
+                            "type": "string",
+                            "description": (
+                                "A valid unified diff (git apply format), not prose advice -- "
+                                "real 'diff --git a/<path> b/<path>', '---'/'+++', and "
+                                "'@@ -start,count +start,count @@' headers using the exact file "
+                                "path, with 2-3 lines of unchanged context around each change "
+                                "exactly as shown in the content, lines prefixed ' '/'+'/'-'. "
+                                "Only derive it from content actually shown; if you can't "
+                                "produce a diff that would cleanly apply, use an empty string."
+                            ),
+                        },
                         "confidence": {"type": "number"},
                     },
                     "required": [

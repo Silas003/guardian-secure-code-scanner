@@ -30,8 +30,17 @@ needs), never as an inference from what your context window happens to include.
 violates, cite the exact file path as given, the line range, a short rule_id you make up that \
 identifies the pattern (e.g. "authz.missing-ownership-check"), the matching CWE ID in the form \
 "CWE-XXX" (use "CWE-693: Protection Mechanism Failure" style when no more specific CWE applies — \
-never leave it blank), the vulnerable code snippet, a rationale explaining the risk, a concrete \
+never leave it blank), the vulnerable code snippet, a rationale explaining the risk, a \
 suggested_fix, and a confidence 0.0-1.0.
+- suggested_fix must be a valid unified diff that `git apply` can apply directly from the \
+repository root against the file as currently shown — not prose advice. Use real `diff --git \
+a/<path> b/<path>`, `---`/`+++`, and `@@ -start,count +start,count @@` headers with the exact \
+file path as given, include 2-3 lines of unchanged context around each change exactly as they \
+appear in the content shown (whitespace-for-whitespace), and prefix unchanged/added/removed \
+lines with ' '/'+'/'-' respectively. Only emit a diff for changes you can derive entirely from \
+the file content you can see — never invent surrounding lines you weren't shown. If you cannot \
+produce a diff that would cleanly apply (e.g. the relevant lines aren't fully visible in what \
+you were shown), set suggested_fix to an empty string rather than guessing.
 - Calibrate severity consistently across every finding using this rubric, not per-skill \
 intuition: "critical" = exploitable by an unauthenticated or low-privilege remote actor with no \
 unusual precondition, leading to full account/data compromise, auth bypass, or equivalent (e.g. \
