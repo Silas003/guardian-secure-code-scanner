@@ -82,6 +82,20 @@ def apply_and_commit(
         diff_text += "\n"
     patch_file.write_text(diff_text)
     try:
+        # --numstat (a dry-run info query, doesn't touch the working tree)
+        # asks git's own patch parser which paths the diff touches, so the
+        # add below stages exactly those -- not `git add -A`, which swept up
+        # this CI job's own downloaded patch-store artifact files
+        # (.spa-patches.json, the zip it came in) into a real fix commit on
+        # a real repo the first time this ran end-to-end.
+        numstat = subprocess.run(
+            ["git", "apply", "--numstat", str(patch_file)],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+        )
+        touched_files = [line.split("\t")[-1] for line in numstat.stdout.splitlines() if line]
+
         result = subprocess.run(
             ["git", "apply", "--whitespace=nowarn", str(patch_file)],
             cwd=repo_root,
@@ -93,7 +107,7 @@ def apply_and_commit(
     finally:
         patch_file.unlink(missing_ok=True)
 
-    subprocess.run(["git", "add", "-A"], cwd=repo_root, check=True)
+    subprocess.run(["git", "add", "--", *touched_files], cwd=repo_root, check=True)
     trailer = build_commit_trailer(accept_event.finding_id, version, accept_event.accepting_user)
     message = f"spa-agent: apply accepted fix for finding {accept_event.finding_id}\n\n{trailer}"
     subprocess.run(["git", "commit", "-q", "-m", message], cwd=repo_root, check=True)
