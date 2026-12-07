@@ -6,6 +6,7 @@ from spa.baseline import commit_and_push_baseline
 def _init_repo_with_remote(tmp_path):
     remote = tmp_path / "remote.git"
     subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+    subprocess.run(["git", "symbolic-ref", "HEAD", "refs/heads/main"], cwd=remote, check=True)
 
     work = tmp_path / "work"
     work.mkdir()
