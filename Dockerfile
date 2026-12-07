@@ -31,7 +31,14 @@ RUN apt-get update \
     && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends git \
     && rm -rf /var/lib/apt/lists/* \
-    && git config --system --add safe.directory '*'
+    && git config --system --add safe.directory '*' \
+    # Remediation commits as itself, not as whichever human last clicked
+    # Accept (that's recorded separately, in the Spa-Finding-Accepted-By
+    # trailer) -- confirmed via a real CI run that git refuses to commit
+    # at all without *some* configured identity, and this image has no
+    # user-level git config of its own to fall back on.
+    && git config --system user.email "spa-agent@noreply" \
+    && git config --system user.name "spa-agent"
 
 # Skills are versioned together with the image tag (DESIGN.md §2.4): shipped
 # here, not read from the application repo under review, so a PR can't alter
