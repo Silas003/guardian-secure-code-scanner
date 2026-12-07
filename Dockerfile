@@ -23,7 +23,12 @@ COPY --from=builder /install /usr/local
 # runner, potentially owned by a different uid than whatever runs inside the
 # container -- without it, git >=2.35 refuses every operation with
 # "detected dubious ownership in repository".
+# upgrade picks up whatever OS package security patches Debian has
+# actually shipped since this base image was built (e.g. the openssl/
+# libzstd1 CVEs Trivy flags here) -- install alone would leave the
+# image pinned to the base's original (potentially vulnerable) versions.
 RUN apt-get update \
+    && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends git \
     && rm -rf /var/lib/apt/lists/* \
     && git config --system --add safe.directory '*'
