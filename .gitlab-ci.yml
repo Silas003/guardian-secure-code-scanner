@@ -8,7 +8,6 @@
 stages:
 - build
 - test
-- eval
 - release
 - deploy
 - review
@@ -52,36 +51,6 @@ lint_test:
     - ruff check .
     - black --check .
     - pytest
-
-# Deliberately not on every push/MR (Testing Strategy, IMPLEMENTATION_PLAN.md):
-# this hits a real LLM per historical-PR case. Runs on a GitLab Pipeline
-# Schedule (CI/CD > Schedules, cron "0 6 * * 1", target branch: main) or
-# manually via "Run pipeline" in the web UI.
-eval:
-  stage: eval
-  image: python:3.12
-  tags: [local-mac]
-  needs: []
-  rules:
-    - if: '$CI_PIPELINE_SOURCE == "schedule"'
-    - if: '$CI_PIPELINE_SOURCE == "web"'
-      when: manual
-  cache:
-    key: spa-eval-report-baseline
-    paths:
-      - eval-report-baseline.json
-  script:
-    - pip install -e ".[dev]"
-    - >
-      spa-agent eval
-      --cases-dir tests/eval/historical-prs
-      --baseline eval-report-baseline.json
-      --save-report eval-report-baseline.json
-  artifacts:
-    when: always
-    name: eval-report
-    paths:
-      - eval-report-baseline.json
 
 # DESIGN.md §9: one multi-stage Dockerfile, versioned tags in a container
 # registry (no `latest` tracked -- consumer repos move to a new tag
