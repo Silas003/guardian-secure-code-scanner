@@ -97,23 +97,40 @@ publish_image:
     - REGISTRY="${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
     - IMAGE_REF="${REGISTRY}/${ECR_REPOSITORY}:latest"
     - aws ecr get-login-password --region "$AWS_REGION" | docker login --username AWS --password-stdin "$REGISTRY"
-    - docker build -t "$IMAGE_REF" .
-    - DIGEST=$(docker push "$IMAGE_REF" | grep -oE 'sha256:[a-f0-9]{64}' | tail -1)
+    # This runner is arm64 (Apple Silicon) -- a plain `docker build` only
+    # ever produces an arm64 image, which fails with "exec format error"
+    # on the amd64 hosts most CI/cloud infra (e.g. GitHub's ubuntu-latest
+    # runners) actually uses. binfmt + buildx cross-build both platforms
+    # via QEMU emulation and push a proper multi-arch manifest.
+    - docker run --rm --privileged tonistiigi/binfmt --install all
+    - docker buildx create --use --name spa-builder --driver docker-container
+    - docker buildx build --platform linux/amd64,linux/arm64 -t "$IMAGE_REF" --push .
+    - DIGEST=$(docker buildx imagetools inspect "$IMAGE_REF" | awk '/^Digest:/{print $2; exit}')
     - 'echo "Pushed ${IMAGE_REF}@${DIGEST}"'
     # Threat model's "Supply chain / tampered image" mitigation (DESIGN.md
     # §8): the image we just built is itself scanned by Trivy, same as any
     # dependency this agent's own output recommends scanning. Native GitLab
     # Container Scanning report format so findings show in the Security
     # Dashboard; --exit-code 1 still fails the release on CRITICAL/HIGH.
+    # Scans the amd64 leg specifically -- the common deployment target.
     - >
       docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD":/work -w /work
-      aquasec/trivy:0.56.2 image --severity CRITICAL,HIGH --exit-code 1
+      aquasec/trivy:0.56.2 image --platform linux/amd64 --severity CRITICAL,HIGH --exit-code 1
       --format template --template "@/contrib/gitlab.tpl"
       --output gl-container-scanning-report.json "$IMAGE_REF"
-    - curl -sSL -o /usr/local/bin/cosign https://github.com/sigstore/cosign/releases/download/v2.4.1/cosign-linux-amd64
+    # cosign itself runs directly on this (arm64) runner, not inside the
+    # image being built -- matching its binary to *this* host's arch, not
+    # the image's, which is why this isn't hardcoded to one architecture.
+    - |
+      case "$(uname -m)" in
+        aarch64|arm64) COSIGN_ARCH=arm64 ;;
+        *) COSIGN_ARCH=amd64 ;;
+      esac
+    - curl -sSL -o /usr/local/bin/cosign "https://github.com/sigstore/cosign/releases/download/v2.4.1/cosign-linux-${COSIGN_ARCH}"
     - chmod +x /usr/local/bin/cosign
     # Signs by digest, not the mutable tag, per DESIGN.md §9's "pinned by
-    # tag (ideally digest)".
+    # tag (ideally digest)" -- the multi-arch manifest-list digest, which
+    # covers both platform images under it.
     - COSIGN_EXPERIMENTAL=1 cosign sign --yes --identity-token="$SIGSTORE_ID_TOKEN" "${REGISTRY}/${ECR_REPOSITORY}@${DIGEST}"
   artifacts:
     when: always
