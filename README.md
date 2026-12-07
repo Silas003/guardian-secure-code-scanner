@@ -29,7 +29,7 @@ until they are:
   negative credential-scope test, and the real `/spa accept` comment parsing are all verified
   locally; the end-to-end Accept click on a real PR is not.
 - **Live image build/push/sign** (`.github/workflows/publish-image.yml`): valid YAML, never run
-  against a real `ghcr.io` registry + cosign/OIDC. Until it has, `action.yml` builds the image
+  against a real AWS ECR registry + cosign/OIDC. Until it has, `action.yml` builds the image
   directly from this repo's `Dockerfile` at whatever ref you reference (see Install, below) rather
   than pulling a published tag.
 - **A real 30–50 historical-PR eval corpus** (Phase 7): `tests/eval/historical-prs/` currently ships
@@ -86,8 +86,10 @@ Two things that aren't obvious until you hit them:
 - **`@main` (not `@v1`) until a real release exists.** `action.yml`'s `image: "Dockerfile"` means
   GitHub builds the image fresh from source at whatever ref you reference — no registry needed, just
   slower per-run. Once `.github/workflows/publish-image.yml` has actually pushed a signed tag to
-  `ghcr.io`, switch `image:` to that tag and your workflow to `@v1` for a faster, pinned, reproducible
-  run (see `docs/DESIGN.md` §9 on why a floating tag isn't the end state).
+  ECR, switch `image:` to that tag and your workflow to `@v1` for a faster, pinned, reproducible
+  run (see `docs/DESIGN.md` §9 on why a floating tag isn't the end state). Note that ECR
+  repositories are private by default, so consumers pulling `docker://...` will need their own
+  AWS pull credentials configured in the workflow — unlike a public `ghcr.io` package.
 
 See `action.yml` for every input, and its trailing comment block for the full review + remediation +
 lifecycle job trio (the remediation job needs its own, narrower `GITHUB_REMEDIATION_TOKEN` — never

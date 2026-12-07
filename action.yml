@@ -48,9 +48,10 @@ runs:
   using: "docker"
   # Builds straight from this repo's Dockerfile at the referenced ref --
   # no registry/publish step needed. Once .github/workflows/publish-image.yml
-  # has actually pushed a signed tag to ghcr.io, switch this to
-  # "docker://ghcr.io/<owner>/security-pipeline-agent:v1" instead (faster:
-  # skips a rebuild on every job run).
+  # has actually pushed a signed tag to ECR, switch this to
+  # "docker://<account-id>.dkr.ecr.<region>.amazonaws.com/<repo>:v1" instead
+  # (faster: skips a rebuild on every job run). ECR repos are private by
+  # default, so this job will also need AWS pull credentials configured.
   image: "Dockerfile"
   args:
     # No --repo: action.yml expressions can only see `inputs`/`env`, not
