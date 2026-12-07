@@ -38,6 +38,7 @@ secret_detection:
 lint_test:
   stage: test
   image: python:3.12
+  tags: [local-mac]
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
@@ -54,6 +55,7 @@ lint_test:
 eval:
   stage: eval
   image: python:3.12
+  tags: [local-mac]
   rules:
     - if: '$CI_PIPELINE_SOURCE == "schedule"'
     - if: '$CI_PIPELINE_SOURCE == "web"'
@@ -86,6 +88,7 @@ eval:
 publish_image:
   stage: release
   image: docker:24
+  tags: [local-mac]
   services:
     - docker:24-dind
   variables:
