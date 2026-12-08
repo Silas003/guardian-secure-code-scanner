@@ -46,11 +46,12 @@ outputs:
 
 runs:
   using: "docker"
-  # Pulls the pre-built, Trivy-scanned, cosign-signed image from ECR
-  # Public instead of rebuilding the Dockerfile on every job run -- no AWS
-  # credentials needed since the repo is public. Published by the
-  # `publish_image` job in .gitlab-ci.yml (this repo's canonical CI).
-  image: "docker://public.ecr.aws/d6w1f6r8/guardian/secure-code:latest"
+  # Pulls the pre-built, multi-arch (amd64+arm64) image from Docker Hub
+  # instead of rebuilding the Dockerfile on every job run -- no
+  # credentials needed since the repo is public. Currently published by a
+  # manual local `docker buildx build --push` (ECR Public is blocked on an
+  # unresolved IAM issue -- see .gitlab-ci.yml); not yet wired into CI.
+  image: "docker://docker.io/nck03/guardian-secure-code:latest"
   args:
     # No --repo: action.yml expressions can only see `inputs`/`env`, not
     # `github` -- but a Docker action's container already runs with its
