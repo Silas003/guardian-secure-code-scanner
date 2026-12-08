@@ -225,10 +225,79 @@ error instead of a corrupt-patch failure). It's a real behavioral change,
 not just a storage-location swap like §5's actual fix — revisit it as its
 own decision, separate from the distribution questions above.
 
-## 6. Open items
+## 6. 2026-12-08 follow-up: registry pivot, a real SHA-binding bug, and finishing the one-liner
+
+**Public registry: ECR Public blocked, Docker Hub used instead.** ECR Public
+needs two separate IAM permissions just to log in
+(`ecr-public:GetAuthorizationToken` plus the unrelated-namespace
+`sts:GetServiceBearerToken`, the latter requiring a `sts:AWSServiceName`
+condition) on top of the push/read actions themselves — repeated grants
+still left `sts:GetServiceBearerToken` denied after several attempts, with
+no further diagnostic available from this side. Pivoted to Docker Hub
+(`docker.io/nck03/guardian-secure-code`) for the public image instead: a
+single username + access token, no IAM policy surface at all. `action.yml`
+and the reusable workflow (§2.3, now built — see below) point at it.
+`.gitlab-ci.yml` still carries the ECR Public push step, unexercised while
+blocked; worth deciding whether to keep chasing the IAM fix or drop it
+entirely once Docker Hub proves itself as the long-term target.
+
+**§2.3 (reusable workflow) is now built**, not just recommended:
+`.github/workflows/spa.yml` + `templates/github-workflow.yml`. `action.yml`
+gained a `command` input (`review` | `remediate` | `lifecycle`) so one
+Docker action can run any of the three, instead of being hardcoded to
+`review` — the blocker that previously made a one-line `uses:` impossible
+for the Accept/remediate step.
+
+**The remediate job's checkout fully collapsed, closing a gap left in §5.**
+§5 eliminated the CI-artifact patch handoff but the consumer workflow still
+needed a hand-rolled `actions/github-script` step to resolve the triggering
+comment's PR (head branch + sha) before an explicit, parameterized checkout
+could run — `remediate` couldn't be a `uses:` one-liner the way `review`
+could. `GitHubRemediationAdapter.resolve_and_checkout_pr_head()` now does
+that resolution itself (same API call the github-script step made) and
+checks the branch out in-container (`git fetch` + `git checkout -B ref
+FETCH_HEAD` — a plain `git checkout <ref>` fails because a fetch alone
+doesn't create a local branch). The consumer workflow's `remediate` job is
+now: a generic `actions/checkout@v4` (still needs the write-scoped token,
+for the credential it wires into `.git/config`) + one `uses:` line. No
+`ref:`, no `branch:` input, no `GITHUB_SHA` override.
+
+**That last point surfaced a real, previously-silent SHA-binding bug.**
+`GITHUB_SHA` for a `pull_request` event is GitHub's synthetic
+`refs/pull/N/merge` commit, not the PR branch's actual tip — and GitHub
+silently ignores any attempt to override its own default env vars, so the
+old workflow's `env: GITHUB_SHA: ${{ steps.pr.outputs.sha }}` override
+(intended to fix exactly this for remediate) never actually took effect.
+This went unnoticed because `review` *also* embedded that same wrong
+merge-commit sha into the patch marker, and the old remediate path's
+(non-functional) override still read back that same ambient value — both
+sides were wrong in the same way, so the comparison coincidentally lined
+up. `resolve_and_checkout_pr_head`'s real API lookup broke that symmetry:
+every patch started looking stale the instant one side (remediate) started
+comparing against the real branch head while the other (review) still
+embedded the merge commit. Fixed in `GitHubAdapter` — a separate
+`pr_head_sha` (read from `pull_request.head.sha` in the webhook payload)
+is now what gets embedded in the marker, while `self.sha` (used for
+`commit_id`/SARIF, already working) is untouched. Confirmed live:
+found → applied → pushed → auto-re-reviewed → PASS, with no stale-patch
+false positive.
+
+**Remediation commits now say what they fixed.** `Patch` gained a
+`message` field (the finding's own one-line description, carried through
+the same comment-marker payload §5 already built), used as the commit
+subject (`spa-agent: fix <message>`) instead of the previous opaque
+`spa-agent: apply accepted fix for finding <id>`. The `Spa-Finding-Id`
+trailer — the actual audit key `is_remediation_commit` checks — is
+unchanged.
+
+## 7. Open items
 
 - [ ] Decide on the pip-installable CLI (§2.2).
 - [ ] Decide whether to pursue regenerate-at-accept remediation (§5).
-- [ ] Build the reusable workflow (§2.3) and migrate `tees-hair-website` to it.
-- [ ] Switch `publish_image` to a public registry (§2.1).
+- [x] Build the reusable workflow (§2.3) — done, §6. Migrating
+      `tees-hair-website` onto it (vs. its current direct `action.yml`
+      one-liners) is still pending.
+- [ ] Decide whether to keep fixing ECR Public's IAM issue or commit to
+      Docker Hub as the real public registry (§6) — currently a manual
+      local `docker buildx push`, not wired into `.gitlab-ci.yml`.
 - [ ] GitHub App: revisit only if/when operating a hosted service is on the table.
