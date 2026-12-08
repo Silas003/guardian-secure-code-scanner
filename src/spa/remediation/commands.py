@@ -88,7 +88,10 @@ def _patch_from_comment_body(comment_body: str) -> Patch | None:
         return None
     try:
         return Patch(
-            finding_id=data["id"], target_sha=data["target_sha"], diff_text=data["diff_text"]
+            finding_id=data["id"],
+            target_sha=data["target_sha"],
+            diff_text=data["diff_text"],
+            message=data.get("message", ""),
         )
     except KeyError:
         return None

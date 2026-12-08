@@ -117,6 +117,7 @@ class GitHubRemediationAdapter:
                         finding_id=self.finding_id,
                         target_sha=data["target_sha"],
                         diff_text=data["diff_text"],
+                        message=data.get("message", ""),
                     )
                 except KeyError:
                     return None
@@ -229,6 +230,7 @@ class GitLabRemediationAdapter:
                 finding_id=self.finding_id,
                 target_sha=data["target_sha"],
                 diff_text=data["diff_text"],
+                message=data.get("message", ""),
             )
         except (ValueError, UnicodeDecodeError, json.JSONDecodeError, KeyError):
             return None

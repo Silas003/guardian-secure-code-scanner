@@ -60,6 +60,10 @@ class Patch:
     finding_id: str
     target_sha: str
     diff_text: str
+    # What the finding actually was, so the remediation commit message can
+    # say what it fixed instead of just an opaque finding id. Empty for any
+    # patch resolved from an older marker that predates this field.
+    message: str = ""
 
 
 @dataclass(frozen=True)

@@ -99,6 +99,9 @@ def finding_marker(finding: Finding, head_sha: str) -> str:
         "file": finding.file,
         "target_sha": head_sha,
         "diff_text": finding.triage.suggested_fix,
+        # Carried through only so the eventual remediation commit's message
+        # can describe what it fixed instead of just an opaque finding id.
+        "message": finding.message,
     }
     encoded = base64.b64encode(json.dumps(payload).encode("utf-8")).decode("ascii")
     return f"<!-- spa-agent:patch:{encoded} -->"

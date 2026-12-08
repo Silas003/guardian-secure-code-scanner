@@ -46,6 +46,7 @@ def test_finding_marker_round_trips_the_full_patch():
         "file": finding.file,
         "target_sha": "deadbeef",
         "diff_text": "--- a\n+++ b\n",
+        "message": finding.message,
     }
 
 

@@ -109,7 +109,12 @@ def apply_and_commit(
 
     subprocess.run(["git", "add", "--", *touched_files], cwd=repo_root, check=True)
     trailer = build_commit_trailer(accept_event.finding_id, version, accept_event.accepting_user)
-    message = f"spa-agent: apply accepted fix for finding {accept_event.finding_id}\n\n{trailer}"
+    subject = (
+        f"spa-agent: fix {patch.message}"
+        if patch.message
+        else f"spa-agent: apply accepted fix for finding {accept_event.finding_id}"
+    )
+    message = f"{subject}\n\n{trailer}"
     subprocess.run(["git", "commit", "-q", "-m", message], cwd=repo_root, check=True)
     sha = subprocess.run(
         ["git", "rev-parse", "HEAD"], cwd=repo_root, check=True, capture_output=True, text=True
