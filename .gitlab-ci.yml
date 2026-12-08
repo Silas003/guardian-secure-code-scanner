@@ -57,9 +57,18 @@ lint_test:
 # is a floating tag that changes underneath anyone pinned to it, unlike
 # DESIGN.md §9's original "versioned tags only" model.
 #
+# Also pushes the same multi-arch manifest to ECR Public
+# (public.ecr.aws/d6w1f6r8/guardian/secure-code), so action.yml and any
+# `docker pull` can reach it with zero AWS credentials of any kind.
+#
 # Requires these CI/CD variables (Settings > CI/CD > Variables), masked
 # and protected:
 #   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION, ECR_REPOSITORY
+# The same IAM user/role also needs public-ECR permissions (distinct from
+# the private-ECR ones already granted): ecr-public:GetAuthorizationToken,
+# sts:GetServiceBearerToken, ecr-public:BatchCheckLayerAvailability,
+# ecr-public:InitiateLayerUpload, ecr-public:UploadLayerPart,
+# ecr-public:CompleteLayerUpload, ecr-public:PutImage.
 publish_image:
   stage: release
   image: docker:24
@@ -96,17 +105,25 @@ publish_image:
     - ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
     - REGISTRY="${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
     - IMAGE_REF="${REGISTRY}/${ECR_REPOSITORY}:latest"
+    - PUBLIC_IMAGE_REF="public.ecr.aws/d6w1f6r8/guardian/secure-code:latest"
     - aws ecr get-login-password --region "$AWS_REGION" | docker login --username AWS --password-stdin "$REGISTRY"
+    # ECR Public's auth/control-plane API only exists in us-east-1,
+    # regardless of which region the private ECR repo above lives in --
+    # this is a hard AWS constraint, not a config choice.
+    - aws ecr-public get-login-password --region us-east-1 | docker login --username AWS --password-stdin public.ecr.aws
     # This runner is arm64 (Apple Silicon) -- a plain `docker build` only
     # ever produces an arm64 image, which fails with "exec format error"
     # on the amd64 hosts most CI/cloud infra (e.g. GitHub's ubuntu-latest
     # runners) actually uses. binfmt + buildx cross-build both platforms
-    # via QEMU emulation and push a proper multi-arch manifest.
+    # via QEMU emulation and push a proper multi-arch manifest. A single
+    # build pushes identical content to both registries via two -t flags,
+    # so this only costs one build, not two.
     - docker run --rm --privileged tonistiigi/binfmt --install all
     - docker buildx create --use --name spa-builder --driver docker-container
-    - docker buildx build --platform linux/amd64,linux/arm64 -t "$IMAGE_REF" --push .
+    - docker buildx build --platform linux/amd64,linux/arm64 -t "$IMAGE_REF" -t "$PUBLIC_IMAGE_REF" --push .
     - DIGEST=$(docker buildx imagetools inspect "$IMAGE_REF" | awk '/^Digest:/{print $2; exit}')
     - 'echo "Pushed ${IMAGE_REF}@${DIGEST}"'
+    - 'echo "Pushed ${PUBLIC_IMAGE_REF}@${DIGEST}"'
     # Threat model's "Supply chain / tampered image" mitigation (DESIGN.md
     # §8): the image we just built is itself scanned by Trivy, same as any
     # dependency this agent's own output recommends scanning. Native GitLab
@@ -130,14 +147,18 @@ publish_image:
     - chmod +x /usr/local/bin/cosign
     # Signs by digest, not the mutable tag, per DESIGN.md §9's "pinned by
     # tag (ideally digest)" -- the multi-arch manifest-list digest, which
-    # covers both platform images under it.
+    # covers both platform images under it. Signed under both registry
+    # references since cosign's signature record is scoped per-repository,
+    # even though the digest (and thus the image content) is identical.
     - COSIGN_EXPERIMENTAL=1 cosign sign --yes --identity-token="$SIGSTORE_ID_TOKEN" "${REGISTRY}/${ECR_REPOSITORY}@${DIGEST}"
+    - COSIGN_EXPERIMENTAL=1 cosign sign --yes --identity-token="$SIGSTORE_ID_TOKEN" "public.ecr.aws/d6w1f6r8/guardian/secure-code@${DIGEST}"
   artifacts:
     when: always
     reports:
       container_scanning: gl-container-scanning-report.json
 
-# Consumers verify with:
-#   cosign verify <account-id>.dkr.ecr.<region>.amazonaws.com/<ECR_REPOSITORY>:latest \
+# Consumers verify with (public path, no AWS credentials needed):
+#   cosign verify public.ecr.aws/d6w1f6r8/guardian/secure-code:latest \
 #     --certificate-identity-regexp 'https://<gitlab-host>/ftsg/guardian-secure-code-scanner//.*' \
 #     --certificate-oidc-issuer https://<gitlab-host>
+# Private-ECR path still verifies the same way, with the private image ref.

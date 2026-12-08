@@ -46,13 +46,11 @@ outputs:
 
 runs:
   using: "docker"
-  # Builds straight from this repo's Dockerfile at the referenced ref --
-  # no registry/publish step needed. Once .github/workflows/publish-image.yml
-  # has actually pushed a signed tag to ECR, switch this to
-  # "docker://<account-id>.dkr.ecr.<region>.amazonaws.com/<repo>:v1" instead
-  # (faster: skips a rebuild on every job run). ECR repos are private by
-  # default, so this job will also need AWS pull credentials configured.
-  image: "Dockerfile"
+  # Pulls the pre-built, Trivy-scanned, cosign-signed image from ECR
+  # Public instead of rebuilding the Dockerfile on every job run -- no AWS
+  # credentials needed since the repo is public. Published by the
+  # `publish_image` job in .gitlab-ci.yml (this repo's canonical CI).
+  image: "docker://public.ecr.aws/d6w1f6r8/guardian/secure-code:latest"
   args:
     # No --repo: action.yml expressions can only see `inputs`/`env`, not
     # `github` -- but a Docker action's container already runs with its
