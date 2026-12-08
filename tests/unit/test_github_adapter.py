@@ -114,6 +114,61 @@ def test_explicit_base_sha_overrides_the_webhook_event(tmp_path, monkeypatch):
     assert adapter.base_sha == "explicit-sha"
 
 
+def test_pr_head_sha_read_from_the_real_webhook_event_not_ambient_github_sha(tmp_path, monkeypatch):
+    # GITHUB_SHA for a pull_request event is GitHub's synthetic
+    # refs/pull/N/merge commit, not the PR branch's real tip -- pr_head_sha
+    # must come from the webhook payload instead, or every patch embedding
+    # it looks stale the moment remediate resolves the real head via the API.
+    event = tmp_path / "event.json"
+    event.write_text(
+        json.dumps({"pull_request": {"number": 1, "head": {"sha": "real-branch-tip"}}})
+    )
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+
+    adapter = _adapter(lambda req: httpx.Response(200, json=[]), sha="merge-preview-sha")
+
+    assert adapter.pr_head_sha == "real-branch-tip"
+    assert adapter.sha == "merge-preview-sha"  # unchanged -- still used for commit_id/SARIF
+
+
+def test_pr_head_sha_falls_back_to_sha_without_an_event_path(monkeypatch):
+    monkeypatch.delenv("GITHUB_EVENT_PATH", raising=False)
+    adapter = _adapter(lambda req: httpx.Response(200, json=[]), sha="abc123")
+    assert adapter.pr_head_sha == "abc123"
+
+
+def test_post_review_comments_embeds_pr_head_sha_in_the_marker_not_ambient_sha(
+    tmp_path, monkeypatch
+):
+    from spa.report.comments import decode_patch_marker
+
+    event = tmp_path / "event.json"
+    event.write_text(
+        json.dumps({"pull_request": {"number": 42, "head": {"sha": "real-branch-tip"}}})
+    )
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+
+    posted = {}
+
+    def handler(request):
+        if request.method == "GET" and request.url.path.endswith("/comments"):
+            return httpx.Response(200, json=[])
+        if request.method == "POST" and request.url.path.endswith("/comments"):
+            return httpx.Response(201, json={"id": 1})
+        if request.method == "POST" and request.url.path.endswith("/reviews"):
+            posted["review"] = json.loads(request.content)
+            return httpx.Response(200, json={})
+        raise AssertionError(f"unexpected request: {request.method} {request.url}")
+
+    adapter = _adapter(handler, sha="merge-preview-sha")
+    finding = _finding()
+    adapter.post_review_comments([finding], PolicyDecision(passed=False))
+
+    marker = decode_patch_marker(posted["review"]["comments"][0]["body"])
+    assert marker["target_sha"] == "real-branch-tip"
+    assert posted["review"]["commit_id"] == "merge-preview-sha"  # unaffected by the fix
+
+
 def test_is_fork_defaults_false_without_an_event_path(monkeypatch):
     monkeypatch.delenv("GITHUB_EVENT_PATH", raising=False)
     adapter = _adapter(lambda req: httpx.Response(200, json=[]))

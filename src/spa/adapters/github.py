@@ -38,10 +38,21 @@ class GitHubAdapter:
         self.repository = repository or require_env("GITHUB_REPOSITORY")
         self.sha = sha or os.environ.get("GITHUB_SHA", "")
         self.event_name = event_name or os.environ.get("GITHUB_EVENT_NAME", "")
-        env_pr_number, env_is_fork, env_base_sha = _pr_info_from_env()
+        env_pr_number, env_is_fork, env_base_sha, env_head_sha = _pr_info_from_env()
         self.pr_number = pr_number if pr_number is not None else env_pr_number
         self.is_fork = is_fork if is_fork is not None else env_is_fork
         self.base_sha = base_sha if base_sha is not None else env_base_sha
+        # Deliberately NOT self.sha: for a pull_request event, GITHUB_SHA is
+        # the synthetic refs/pull/N/merge commit, not the PR branch's actual
+        # head -- fine for commit_id/SARIF below (GitHub accepts either),
+        # but wrong for the patch marker's SHA-binding, which remediate
+        # later compares against the real branch tip resolved via the API
+        # (GitHubRemediationAdapter.resolve_and_checkout_pr_head). Embedding
+        # the merge-commit sha there would make every patch look stale the
+        # instant remediate does a real lookup instead of also trusting the
+        # (silently-unoverridable -- GitHub ignores env: overrides of its
+        # own default GITHUB_* vars) ambient GITHUB_SHA.
+        self.pr_head_sha = env_head_sha or self.sha
         token = token or os.environ.get("GITHUB_TOKEN", "")
         self._client = client or httpx.Client(
             base_url=GITHUB_API_BASE,
@@ -106,7 +117,7 @@ class GitHubAdapter:
         if not inline:
             return
         comments = [
-            {"path": f.file, "line": f.line_end, "body": build_inline_comment(f, self.sha)}
+            {"path": f.file, "line": f.line_end, "body": build_inline_comment(f, self.pr_head_sha)}
             for f in inline
         ]
         self._client.post(
@@ -154,30 +165,35 @@ class GitHubAdapter:
         ).raise_for_status()
 
 
-def _pr_info_from_env() -> tuple[int | None, bool, str | None]:
-    """Returns (pr_number, is_fork, base_sha). GitHub Actions still exposes
-    GITHUB_TOKEN and any configured secrets to a `pull_request`-triggered
-    job even for a fork PR -- this is the signal needed to detect "about to
-    send untrusted fork content to an LLM with our credentials"
+def _pr_info_from_env() -> tuple[int | None, bool, str | None, str | None]:
+    """Returns (pr_number, is_fork, base_sha, head_sha). GitHub Actions still
+    exposes GITHUB_TOKEN and any configured secrets to a `pull_request`-
+    triggered job even for a fork PR -- this is the signal needed to detect
+    "about to send untrusted fork content to an LLM with our credentials"
     (DESIGN.md §8's fork-PR threat). `base_sha` (pull_request.base.sha) is
     what diff mode must diff against -- without it, there is no CLI flag
     supplying the base ref in CI, and `git diff HEAD` against a clean
-    checkout is always empty (silently "no findings", not an error)."""
+    checkout is always empty (silently "no findings", not an error).
+    `head_sha` (pull_request.head.sha) is the PR branch's real tip commit --
+    distinct from the ambient GITHUB_SHA, which for this event is GitHub's
+    synthetic refs/pull/N/merge commit."""
     event_path = os.environ.get("GITHUB_EVENT_PATH")
     if not event_path or not os.path.exists(event_path):
-        return None, False, None
+        return None, False, None, None
     with open(event_path) as fh:
         event = json.load(fh)
     pr = event.get("pull_request")
     if not isinstance(pr, dict):
         number = event.get("number")
-        return (number if isinstance(number, int) else None), False, None
+        return (number if isinstance(number, int) else None), False, None, None
 
     number = pr.get("number")
-    head_repo = (pr.get("head") or {}).get("repo") or {}
+    head = pr.get("head") or {}
+    head_repo = head.get("repo") or {}
     base = pr.get("base") or {}
     base_repo = base.get("repo") or {}
     head_full_name = head_repo.get("full_name")
     is_fork = bool(head_full_name) and head_full_name != base_repo.get("full_name")
     base_sha = base.get("sha")
-    return (number if isinstance(number, int) else None), is_fork, base_sha
+    head_sha = head.get("sha")
+    return (number if isinstance(number, int) else None), is_fork, base_sha, head_sha
