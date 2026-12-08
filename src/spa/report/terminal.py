@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import json
+import re
 from collections import Counter
 from pathlib import Path
 
+from spa.finding import Finding, PolicyDecision
 from spa.orchestrator import ReviewRun
+from spa.report.comments import SEVERITY_EMOJI, cwe_link
 
 SEVERITY_COLOR = {
     "critical": "\033[1;31m",
@@ -16,6 +19,104 @@ RESET = "\033[0m"
 PASS_COLOR = "\033[1;32m"
 FAIL_COLOR = "\033[1;31m"
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+
+_LANGUAGE_BY_SUFFIX = {
+    ".py": "python",
+    ".ts": "ts",
+    ".tsx": "tsx",
+    ".js": "js",
+    ".jsx": "jsx",
+    ".go": "go",
+    ".rb": "ruby",
+    ".java": "java",
+    ".kt": "kotlin",
+    ".rs": "rust",
+    ".php": "php",
+    ".cs": "csharp",
+    ".sh": "bash",
+    ".yml": "yaml",
+    ".yaml": "yaml",
+    ".json": "json",
+    ".md": "markdown",
+    ".sql": "sql",
+    ".tf": "hcl",
+    ".html": "html",
+    ".css": "css",
+}
+_SUGGESTED_FIX_COLLAPSE_LINES = 30
+
+
+def _looks_like_unified_diff(text: str) -> bool:
+    diff_lines = text.splitlines()
+    has_hunk = any(line.startswith("@@") for line in diff_lines)
+    has_file_headers = any(line.startswith("--- ") for line in diff_lines) and any(
+        line.startswith("+++ ") for line in diff_lines
+    )
+    return has_hunk or has_file_headers
+
+
+def _language_for(path: str) -> str:
+    return _LANGUAGE_BY_SUFFIX.get(Path(path).suffix.lower(), "")
+
+
+def _markdown_code_block(text: str, language: str = "") -> list[str]:
+    text = text.strip("\n")
+    longest_run = max((len(match) for match in re.findall(r"`+", text)), default=0)
+    fence = "`" * max(3, longest_run + 1)
+    return [f"{fence}{language}", *text.splitlines(), fence]
+
+
+def _render_finding_markdown(finding: Finding, decision: PolicyDecision) -> list[str]:
+    blocking = " 🚫" if finding.id in decision.blocking_findings else ""
+    location = f"`{finding.file}:{finding.line_start}-{finding.line_end}`"
+    lines = [f"**{location}**{blocking} — {finding.message}", ""]
+    meta = f"`{finding.skill or finding.scanner}/{finding.rule_id}`"
+    cwe = cwe_link(finding.cwe)
+    if cwe:
+        meta += f" · {cwe}"
+    lines.extend([meta, ""])
+    if finding.triage.rationale:
+        lines.extend([f"**Why:** {finding.triage.rationale}", ""])
+    if finding.code_snippet:
+        snippet = finding.code_snippet.strip().splitlines()[0][:160]
+        lines.extend(["**Code**", ""])
+        lines.extend(_markdown_code_block(snippet, _language_for(finding.file)))
+        lines.append("")
+    if finding.triage.suggested_fix:
+        fix = finding.triage.suggested_fix.strip("\n")
+        language = "diff" if _looks_like_unified_diff(fix) else "text"
+        block = _markdown_code_block(fix, language)
+        line_count = len(fix.splitlines())
+        if line_count <= _SUGGESTED_FIX_COLLAPSE_LINES:
+            lines.extend(["**🔧 Suggested fix**", ""])
+            lines.extend(block)
+        else:
+            lines.extend([f"<details><summary>🔧 Suggested fix ({line_count} lines)</summary>", ""])
+            lines.extend(block)
+            lines.extend(["", "</details>"])
+        lines.append("")
+    return lines
+
+
+def _render_finding_terminal(finding: Finding, decision: PolicyDecision) -> list[str]:
+    location = f"{finding.file}:{finding.line_start}-{finding.line_end}"
+    blocking = " 🚫" if finding.id in decision.blocking_findings else ""
+    cwe_suffix = f" [{finding.cwe}]" if finding.cwe else ""
+    lines = [
+        f"{location}{blocking} ({finding.skill or finding.scanner}/{finding.rule_id}){cwe_suffix}"
+    ]
+    lines.append(f"  {finding.message}")
+    if finding.triage.rationale:
+        lines.append(f"  Why: {finding.triage.rationale}")
+    if finding.code_snippet:
+        snippet = finding.code_snippet.strip().splitlines()[0][:160]
+        lines.extend(["  Code:", f"    {snippet}"])
+    if finding.triage.suggested_fix:
+        lines.append("  Suggested fix:")
+        for line in finding.triage.suggested_fix.strip("\n").splitlines():
+            lines.append(f"    {line}" if line else "")
+    lines.append("")
+    return lines
 
 
 def format_report(
@@ -69,24 +170,23 @@ def format_report(
     if not run.findings:
         lines.append("No findings.")
     else:
-        ordered = sorted(run.findings, key=lambda f: SEVERITY_ORDER.get(f.severity, 9))
-        for finding in ordered:
-            severity_color = SEVERITY_COLOR.get(finding.severity, "") if color else ""
-            location = f"{finding.file}:{finding.line_start}-{finding.line_end}"
-            cwe_suffix = f" [{finding.cwe}]" if finding.cwe else ""
-            lines.append(
-                f"{severity_color}[{finding.severity.upper()}]{reset} {location} "
-                f"({finding.skill or finding.scanner}/{finding.rule_id}){cwe_suffix}"
-            )
-            lines.append(f"  {finding.message}")
-            if finding.triage.rationale:
-                lines.append(f"  Why: {finding.triage.rationale}")
-            if finding.code_snippet:
-                snippet = finding.code_snippet.strip().splitlines()[0][:160]
-                lines.append(f"  Code: {snippet}")
-            if finding.triage.suggested_fix:
-                lines.append(f"  Suggested fix: {finding.triage.suggested_fix}")
+        groups: dict[str, list[Finding]] = {}
+        for finding in run.findings:
+            groups.setdefault(finding.severity, []).append(finding)
+        for severity in sorted(groups, key=lambda s: SEVERITY_ORDER.get(s, 9)):
+            group = groups[severity]
+            if color:
+                severity_color = SEVERITY_COLOR.get(severity, "")
+                lines.append(f"{severity_color}{severity.upper()}{reset} · {len(group)}")
+            else:
+                emoji = SEVERITY_EMOJI.get(severity, "")
+                lines.append(f"### {emoji} {severity.upper()} · {len(group)}")
             lines.append("")
+            for finding in sorted(group, key=lambda f: (f.file, f.line_start)):
+                if color:
+                    lines.extend(_render_finding_terminal(finding, run.decision))
+                else:
+                    lines.extend(_render_finding_markdown(finding, run.decision))
 
     if run.skipped:
         lines.append(f"Skipped ({len(run.skipped)}):")

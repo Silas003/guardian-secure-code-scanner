@@ -22,6 +22,95 @@ def _finding(**overrides):
     return Finding.create(**kwargs)
 
 
+def _with_triage(finding, **overrides):
+    return finding.model_copy(update={"triage": finding.triage.model_copy(update=overrides)})
+
+
+def test_format_report_groups_findings_under_severity_headings():
+    run = ReviewRun(
+        findings=[
+            _finding(severity="critical", rule_id="a"),
+            _finding(severity="high", rule_id="b", skill="auth", file="b.py"),
+        ],
+        decision=PolicyDecision(passed=False, blocking_findings=["x"]),
+    )
+
+    report = format_report(run, Path("."), color=False)
+
+    assert "### 🔴 CRITICAL · 1" in report
+    assert "### 🟠 HIGH · 1" in report
+    assert report.index("🔴 CRITICAL") < report.index("🟠 HIGH")
+
+
+def test_format_report_fences_the_suggested_fix_as_a_diff_block():
+    fix = "--- a/api/db.py\n+++ b/api/db.py\n@@ -5,1 +5,1 @@\n-old\n+new\n"
+    finding = _with_triage(_finding(), suggested_fix=fix)
+    run = ReviewRun(
+        findings=[finding],
+        decision=PolicyDecision(passed=False, blocking_findings=[finding.id]),
+    )
+
+    report = format_report(run, Path("."), color=False)
+
+    assert f"```diff\n{fix}```" in report
+
+
+def test_format_report_fences_the_code_snippet_with_a_language_hint():
+    run = ReviewRun(
+        findings=[_finding()],
+        decision=PolicyDecision(passed=False, blocking_findings=["x"]),
+    )
+
+    report = format_report(run, Path("."), color=False)
+
+    assert "```python" in report
+    assert "query = '%s' % username" in report
+
+
+def test_format_report_links_the_cwe_definition_in_markdown():
+    run = ReviewRun(
+        findings=[_finding(cwe="CWE-89")],
+        decision=PolicyDecision(passed=False, blocking_findings=["x"]),
+    )
+
+    report = format_report(run, Path("."), color=False)
+
+    assert "[CWE-89](https://cwe.mitre.org/data/definitions/89.html)" in report
+
+
+def test_format_report_collapses_a_long_suggested_fix():
+    fix = "\n".join(f"+line {i}" for i in range(40))
+    finding = _with_triage(_finding(), suggested_fix=fix)
+
+    report = format_report(ReviewRun(findings=[finding]), Path("."), color=False)
+
+    assert "<details><summary>🔧 Suggested fix (40 lines)</summary>" in report
+    assert "line 39" in report
+
+
+def test_format_report_indents_code_and_fix_in_a_real_terminal():
+    fix = "--- a\n+++ b\n@@\n-old\n+new\n"
+    finding = _with_triage(_finding(), suggested_fix=fix)
+
+    report = format_report(ReviewRun(findings=[finding]), Path("."), color=True)
+
+    assert "```" not in report
+    assert "    --- a" in report
+    assert "    query = '%s' % username" in report
+
+
+def test_format_report_marks_blocking_findings():
+    finding = _finding()
+    run = ReviewRun(
+        findings=[finding],
+        decision=PolicyDecision(passed=False, blocking_findings=[finding.id]),
+    )
+
+    report = format_report(run, Path("."), color=False)
+
+    assert "🚫" in report
+
+
 def test_format_report_colors_pass_and_fail_by_default():
     passing = ReviewRun(decision=PolicyDecision(passed=True))
     failing = ReviewRun(decision=PolicyDecision(passed=False, blocking_findings=["x"]))
