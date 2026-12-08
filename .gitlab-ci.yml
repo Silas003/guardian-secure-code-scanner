@@ -57,8 +57,15 @@ lint_test:
 # is a floating tag that changes underneath anyone pinned to it, unlike
 # DESIGN.md §9's original "versioned tags only" model.
 #
-# ECR Public only -- no private ECR, no Trivy scan (dropped for a minimal,
-# fast job; re-add if image scanning needs to live in CI again).
+# ECR Public only -- no private ECR, no Trivy scan, no cosign signing
+# (dropped for a minimal, fast job). Cosign's keyless signing needs Fulcio
+# to trust this GitLab instance's own OIDC issuer; Sigstore's public-good
+# Fulcio only trusts a pre-vetted issuer list (GitHub Actions, Google,
+# gitlab.com itself) -- a self-managed GitLab instance isn't on it, so
+# every sign attempt failed with "error processing the identity token"
+# regardless of CI config. Re-add if this ever moves to gitlab.com (or a
+# key-based cosign setup, trading the no-secret-to-leak property for one
+# that works anywhere).
 #
 # Requires these CI/CD variables (Settings > CI/CD > Variables), masked
 # and protected: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, with
@@ -83,12 +90,6 @@ publish_image:
     # anyway, so there's no real exposure from skipping TLS to it.
     DOCKER_HOST: tcp://docker:2375
     DOCKER_TLS_CERTDIR: ""
-  # Keyless cosign signing via GitLab's own OIDC ID token (the GitLab
-  # equivalent of GitHub's `id-token: write` + Sigstore/Fulcio/Rekor) --
-  # still no long-lived signing key to leak or rotate.
-  id_tokens:
-    SIGSTORE_ID_TOKEN:
-      aud: sigstore
   rules:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
   before_script:
@@ -97,7 +98,7 @@ publish_image:
     # between aws-cli's bundled Python build and the currently-indexed
     # libexpat. Upgrading first keeps every package on a consistent set.
     - apk update && apk upgrade --no-cache
-    - apk add --no-cache aws-cli curl bash
+    - apk add --no-cache aws-cli
   script:
     # ECR Public's auth/control-plane API only exists in us-east-1,
     # regardless of which AWS account/region this credential otherwise
@@ -113,22 +114,3 @@ publish_image:
     - docker buildx build --platform linux/amd64,linux/arm64 -t "$IMAGE_REF" --push .
     - DIGEST=$(docker buildx imagetools inspect "$IMAGE_REF" | awk '/^Digest:/{print $2; exit}')
     - 'echo "Pushed ${IMAGE_REF}@${DIGEST}"'
-    # cosign itself runs directly on this (arm64) runner, not inside the
-    # image being built -- matching its binary to *this* host's arch, not
-    # the image's, which is why this isn't hardcoded to one architecture.
-    - |
-      case "$(uname -m)" in
-        aarch64|arm64) COSIGN_ARCH=arm64 ;;
-        *) COSIGN_ARCH=amd64 ;;
-      esac
-    - curl -sSL -o /usr/local/bin/cosign "https://github.com/sigstore/cosign/releases/download/v2.4.1/cosign-linux-${COSIGN_ARCH}"
-    - chmod +x /usr/local/bin/cosign
-    # Signs by digest, not the mutable tag, per DESIGN.md §9's "pinned by
-    # tag (ideally digest)" -- the multi-arch manifest-list digest, which
-    # covers both platform images under it.
-    - COSIGN_EXPERIMENTAL=1 cosign sign --yes --identity-token="$SIGSTORE_ID_TOKEN" "${IMAGE_REF%:latest}@${DIGEST}"
-
-# Consumers verify with:
-#   cosign verify public.ecr.aws/d6w1f6r8/guardian/secure-code:latest \
-#     --certificate-identity-regexp 'https://<gitlab-host>/ftsg/guardian-secure-code-scanner//.*' \
-#     --certificate-oidc-issuer https://<gitlab-host>
