@@ -1,0 +1,124 @@
+# Reusable workflow -- the "background" half of the distribution model.
+#
+# Consumers do NOT copy this file. Their whole workflow is a single calling
+# job (see templates/github-workflow.yml):
+#
+#   jobs:
+#     security:
+#       uses: <owner>/security-pipeline-agent/.github/workflows/spa.yml@main
+#       secrets: inherit
+#
+# Everything the consumer used to hand-maintain lives here instead: the three
+# job trigger conditions, the read-only-vs-write credential split, the
+# checkouts, and the action steps. Fixing any of it reaches every consumer on
+# their next run.
+#
+# `on: workflow_call` only -- this file never triggers on its own, so it does
+# not run on this repo's own PRs.
+#
+# This file references the action at @main because no release tag exists yet;
+# once one does, switch the caller and these internal refs to @v1 together.
+# If the repo is renamed/forked, update both this file and the caller.
+
+name: AI Security Gate (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      trivy-artifact:
+        description: "Name of a Trivy report artifact uploaded earlier in this run; empty to skip Trivy findings."
+        required: false
+        type: string
+        default: "trivy-report"
+    secrets:
+      ANTHROPIC_API_KEY:
+        description: "Consumer-owned LLM reviewer key (or supply DEEPSEEK_API_KEY instead)."
+        required: false
+      DEEPSEEK_API_KEY:
+        description: "Alternative consumer-owned LLM provider key."
+        required: false
+      GITHUB_REMEDIATION_TOKEN:
+        description: "Consumer-owned, write-scoped PAT (contents:write + pull-requests:write). Required only for Accept/remediate; never the review job's GITHUB_TOKEN."
+        required: false
+
+jobs:
+  # Read-only. Never gets contents: write.
+  ai-security-review:
+    if: github.event_name == 'pull_request' && github.event.pull_request.draft == false
+    permissions:
+      contents: read
+      pull-requests: write
+      security-events: write            # SARIF upload; drop if you don't want it
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }        # diff mode needs the PR base reachable
+
+      # A missing/absent artifact is not fatal -- it just means no Trivy
+      # findings this run. `outcome` guards the path, so a failed download
+      # never forwards a path the action would then fail to open.
+      - id: trivy
+        if: inputs.trivy-artifact != ''
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: ${{ inputs.trivy-artifact }}
+          path: .
+      - id: trivy-report
+        if: steps.trivy.outcome == 'success'
+        run: echo "path=trivy-report.json" >> "$GITHUB_OUTPUT"
+
+      - uses: Silas003/guardian-secure-code-scanner@main
+        with:
+          command: review
+          trivy-report: ${{ steps.trivy-report.outputs.path }}
+          anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+          deepseek-api-key: ${{ secrets.DEEPSEEK_API_KEY }}
+
+  # The one write-scoped job. Everything below is a single `uses:` step.
+  ai-security-remediate:
+    if: >
+      (github.event_name == 'pull_request_review_comment' ||
+       (github.event_name == 'issue_comment' && github.event.issue.pull_request != null)) &&
+      (contains(github.event.comment.body, '/spa accept') ||
+       contains(github.event.comment.body, 'apply fix'))
+    permissions:
+      contents: write                   # write scope lives ONLY here
+      pull-requests: write
+    runs-on: ubuntu-latest
+    steps:
+      # Generic checkout -- deliberately no `ref:`. The action resolves the
+      # triggering comment's PR head and checks it out itself. `token:` is
+      # NOT optional here, even though it looks redundant with the input
+      # below: actions/checkout wires whatever token it's given into the
+      # git credential config used by the later `git push` inside the
+      # container -- omitting it would silently push with the job's
+      # default GITHUB_TOKEN instead of this write-scoped PAT, which both
+      # breaks the credential split (DESIGN.md §2.9) and (GitHub platform
+      # rule) can't trigger the review job's re-run on the new commit.
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_REMEDIATION_TOKEN }}
+      - uses: Silas003/guardian-secure-code-scanner@main
+        with:
+          command: remediate
+          github-remediation-token: ${{ secrets.GITHUB_REMEDIATION_TOKEN }}
+
+  # Reject / Ignore / Request-exception never need write credentials, so this
+  # safely shares the review job's comment scope.
+  ai-security-lifecycle:
+    if: >
+      (github.event_name == 'pull_request_review_comment' ||
+       (github.event_name == 'issue_comment' && github.event.issue.pull_request != null)) &&
+      (contains(github.event.comment.body, '/spa reject') ||
+       contains(github.event.comment.body, '/spa ignore') ||
+       contains(github.event.comment.body, '/spa exception'))
+    permissions:
+      contents: read
+      pull-requests: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Silas003/guardian-secure-code-scanner@main
+        with:
+          command: lifecycle

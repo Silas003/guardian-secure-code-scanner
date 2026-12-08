@@ -122,6 +122,33 @@ class GitHubRemediationAdapter:
                     return None
         return None
 
+    def resolve_and_checkout_pr_head(self) -> str:
+        """Resolves the triggering comment's PR to its *current* head
+        branch/sha and checks that branch out in repo_root -- an
+        issue_comment/pull_request_review_comment event's ambient
+        GITHUB_SHA/GITHUB_REF context reflects the default branch, not the
+        PR, unlike a pull_request event. Doing this here (rather than a
+        consumer-workflow step shelling out to the same GitHub API) is what
+        lets the workflow collapse to a generic checkout + one `uses:`
+        line: it no longer needs to pre-resolve and hand in a ref before
+        this action can even run."""
+        response = self._client.get(f"/repos/{self.repository}/pulls/{self.pr_number}")
+        response.raise_for_status()
+        pr = response.json()
+        ref = pr["head"]["ref"]
+        self.head_sha = pr["head"]["sha"]
+        # A plain actions/checkout only has the *default* branch locally, so
+        # `git checkout <ref>` alone would fail ("pathspec ... did not match")
+        # even after fetching it by name -- a fetch only writes FETCH_HEAD,
+        # it doesn't create a local branch. Build/reset the local branch from
+        # that fetched tip instead, which also discards any stale checkout
+        # the job inherited.
+        subprocess.run(["git", "fetch", "origin", ref], cwd=self.repo_root, check=True)
+        subprocess.run(
+            ["git", "checkout", "--force", "-B", ref, "FETCH_HEAD"], cwd=self.repo_root, check=True
+        )
+        return ref
+
     def commit_patch(self, patch: Patch, branch: str) -> CommitResult:
         result = apply_and_commit(self.repo_root, patch, self.get_accept_event())
         subprocess.run(["git", "push", "origin", f"HEAD:{branch}"], cwd=self.repo_root, check=True)

@@ -75,6 +75,43 @@ def test_github_remediation_adapter_commits_and_pushes_to_the_remote(tmp_path):
     assert "spa-agent" in log
 
 
+def test_github_remediation_adapter_resolves_and_checks_out_pr_head(tmp_path):
+    work, remote = _init_repo_with_remote(tmp_path)
+    subprocess.run(["git", "checkout", "-q", "-b", "pr-branch"], cwd=work, check=True)
+    (work / "app.py").write_text("x = 2\n")
+    subprocess.run(["git", "commit", "-q", "-am", "pr change"], cwd=work, check=True)
+    subprocess.run(["git", "push", "-q", "origin", "pr-branch"], cwd=work, check=True)
+    pr_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=work, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    subprocess.run(["git", "checkout", "-q", "main"], cwd=work, check=True)
+    # A plain actions/checkout leaves only the default branch locally -- the
+    # resolver must create the PR branch from the fetch, not assume it exists.
+    subprocess.run(["git", "branch", "-D", "pr-branch"], cwd=work, check=True)
+
+    def handler(request):
+        assert request.url.path == "/repos/org/repo/pulls/9"
+        return httpx.Response(200, json={"head": {"ref": "pr-branch", "sha": pr_sha}})
+
+    adapter = GitHubRemediationAdapter(
+        repo_root=work,
+        token="t",
+        repository="org/repo",
+        pr_number="9",
+        client=httpx.Client(transport=httpx.MockTransport(handler), base_url=GITHUB_API_BASE),
+    )
+
+    ref = adapter.resolve_and_checkout_pr_head()
+
+    assert ref == "pr-branch"
+    assert adapter.head_sha == pr_sha
+    current_branch = subprocess.run(
+        ["git", "branch", "--show-current"], cwd=work, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    assert current_branch == "pr-branch"
+    assert (work / "app.py").read_text() == "x = 2\n"
+
+
 def test_github_remediation_adapter_reads_finding_id_from_the_real_webhook_comment(
     tmp_path, monkeypatch
 ):

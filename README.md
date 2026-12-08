@@ -55,27 +55,52 @@ until they are:
 ### GitHub
 
 ```yaml
-# .github/workflows/security-review.yml
-permissions:
-  contents: read
+# .github/workflows/spa.yml -- this is the whole consumer file.
+name: AI Security Gate
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  issue_comment:
+    types: [created]                    # /spa accept <id> on the PR conversation
+  pull_request_review_comment:
+    types: [created]                    # "apply fix" reply on an inline finding
+
+permissions:                            # the caller's ceiling; called jobs narrow it
+  contents: write
   pull-requests: write
   security-events: write
 
 jobs:
-  ai-security-review:
-    needs: [sonar, trivy] # however your existing scanners are named, if you have them
-    if: github.event.pull_request.draft == false
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with: { fetch-depth: 0 } # required: diff mode needs the PR's base commit reachable
-      - uses: actions/download-artifact@v4
-        with: { name: trivy-report, path: . }
-      - uses: <owner>/security-pipeline-agent@main
-        with:
-          trivy-report: trivy-report.json
-          anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }} # or deepseek-api-key
+  security:
+    uses: <owner>/security-pipeline-agent/.github/workflows/spa.yml@main
+    secrets:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+      GITHUB_REMEDIATION_TOKEN: ${{ secrets.GITHUB_REMEDIATION_TOKEN }}
 ```
+
+Everything else -- which event runs review vs remediate vs lifecycle, the read-only-vs-write
+credential split, the generic remediation checkout, and the action steps -- lives in the reusable
+workflow (`.github/workflows/spa.yml` in this repo). Consumers never copy or maintain those `if:`
+conditions. `templates/github-workflow.yml` is the same caller file ready to copy.
+
+Only these three things are unavoidably caller-side, because GitHub requires the caller to declare
+them: the trigger events, the maximum token permissions the called jobs may use, and the secrets to
+forward.
+
+`secrets: inherit` (or the explicit `secrets:` map above) only forwards secrets that already exist in
+the consumer's repo — neither creates them. Each consumer must add these under **Settings → Secrets
+and variables → Actions**:
+
+- **`ANTHROPIC_API_KEY`** (or `DEEPSEEK_API_KEY`) — the LLM reviewer key used by `review`.
+- **`GITHUB_REMEDIATION_TOKEN`** — a separate PAT/fine-grained token with `contents:write` +
+  `pull-requests:write`, used only by `remediate`. It must **not** be the default `GITHUB_TOKEN`:
+  commits pushed with `GITHUB_TOKEN` don't trigger other workflow runs, and the review job must
+  never hold write scope (`docs/DESIGN.md` §8).
+
+`GITHUB_TOKEN` itself needs no setup — it's supplied to the review/lifecycle jobs automatically,
+scoped by the caller's `permissions:` block.
 
 Two things that aren't obvious until you hit them:
 
@@ -86,14 +111,15 @@ Two things that aren't obvious until you hit them:
 - **`@main` (not `@v1`) until a real release exists.** `action.yml`'s `image: "Dockerfile"` means
   GitHub builds the image fresh from source at whatever ref you reference — no registry needed, just
   slower per-run. Once `.github/workflows/publish-image.yml` has actually pushed a signed tag to
-  ECR, switch `image:` to that tag and your workflow to `@v1` for a faster, pinned, reproducible
-  run (see `docs/DESIGN.md` §9 on why a floating tag isn't the end state). Note that ECR
-  repositories are private by default, so consumers pulling `docker://...` will need their own
-  AWS pull credentials configured in the workflow — unlike a public `ghcr.io` package.
+  ECR, switch `image:` to that tag and both your caller and the reusable workflow's internal refs to
+  `@v1` together for a faster, pinned, reproducible run (see `docs/DESIGN.md` §9 on why a floating
+  tag isn't the end state). Note that ECR repositories are private by default, so consumers pulling
+  `docker://...` will need their own AWS pull credentials configured in the workflow — unlike a
+  public `ghcr.io` package.
 
-See `action.yml` for every input, and its trailing comment block for the full review + remediation +
-lifecycle job trio (the remediation job needs its own, narrower `GITHUB_REMEDIATION_TOKEN` — never
-the review job's token; see `docs/DESIGN.md` §8).
+If you're not using the reusable workflow, `action.yml`'s trailing comment block shows the
+equivalent hand-rolled review + remediation + lifecycle jobs (the remediation job needs its own,
+narrower `GITHUB_REMEDIATION_TOKEN` — never the review job's token; see `docs/DESIGN.md` §8).
 
 ### GitLab
 

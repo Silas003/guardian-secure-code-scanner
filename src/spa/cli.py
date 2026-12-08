@@ -150,29 +150,38 @@ def _add_remediate_parser(subparsers: argparse._SubParsersAction) -> None:
     parser.add_argument(
         "--branch",
         default=_env("SPA_BRANCH"),
-        help="Branch to push the committed fix to (default: $SPA_BRANCH -- a Docker action's "
-        "args: list is static, so action.yml passes this as an env var instead of a flag; "
-        "validated as required at runtime in _run_remediate, not here, so the error message "
-        "names the right fix instead of argparse's generic 'required' text)",
+        help="Branch to push the committed fix to (default: $SPA_BRANCH). On GitHub this is "
+        "optional -- when omitted, the triggering comment's PR head is resolved and checked "
+        "out automatically (GitHubRemediationAdapter.resolve_and_checkout_pr_head). Required "
+        "for GitLab, which has no equivalent PR-lookup wired in yet.",
     )
 
 
 def _run_remediate(args: argparse.Namespace) -> None:
     from spa.remediation.sha_binding import is_patch_current
 
-    if not args.branch:
-        print("spa-agent: error: --branch (or $SPA_BRANCH) is required for remediate", file=sys.stderr)
-        sys.exit(2)
-
     repo_root = Path(args.repo).resolve()
     if args.platform == "github":
         from spa.remediation.adapters import GitHubRemediationAdapter
 
         adapter = GitHubRemediationAdapter(repo_root=repo_root)
+        # An explicit --branch/$SPA_BRANCH (set by an older consumer
+        # workflow, or GitLab-style manual pre-checkout) is honored as-is;
+        # otherwise resolve the PR's current head ourselves -- this is what
+        # lets a GitHub consumer workflow skip pre-resolving a ref at all.
+        branch = args.branch or adapter.resolve_and_checkout_pr_head()
     else:
         from spa.remediation.adapters import GitLabRemediationAdapter
 
         adapter = GitLabRemediationAdapter(repo_root=repo_root)
+        if not args.branch:
+            print(
+                "spa-agent: error: --branch (or $SPA_BRANCH) is required for "
+                "remediate --platform gitlab",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        branch = args.branch
 
     accept_event = adapter.get_accept_event()
     if not accept_event.finding_id:
@@ -199,7 +208,7 @@ def _run_remediate(args: argparse.Namespace) -> None:
         print("spa-agent: patch is stale; regeneration requested, not applied", file=sys.stderr)
         sys.exit(3)
 
-    result = adapter.commit_patch(patch, args.branch)
+    result = adapter.commit_patch(patch, branch)
     adapter.trigger_rerun()
     print(f"spa-agent: committed accepted fix as {result.sha} ({result.url})")
     sys.exit(0)

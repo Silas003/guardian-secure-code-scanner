@@ -1,0 +1,64 @@
+# Consumer workflow for the Security Pipeline Agent on GitHub Actions.
+# Copy this file to `.github/workflows/spa.yml` in YOUR repo.
+#
+# This is the whole consumer side. Everything else -- which event runs
+# review vs remediate vs lifecycle, the read-only-vs-write credential split,
+# the checkout + action steps -- lives in the reusable workflow this calls
+# (.github/workflows/spa.yml in the action's own repo). So consumers never
+# copy or maintain the job `if:` conditions or the remediation job shape.
+#
+# Only three things are unavoidably caller-side, because GitHub requires the
+# caller to declare them: the trigger events, the maximum token permissions
+# the called jobs may use, and the secrets to forward.
+#
+# --- One-time setup in the consumer's repo -------------------------------
+# Settings -> Secrets and variables -> Actions. The explicit `secrets:`
+# mapping below forwards these; it does not create them. Each consumer owns
+# and pays for its own values:
+#
+#   ANTHROPIC_API_KEY         LLM reviewer key (or DEEPSEEK_API_KEY).
+#   GITHUB_REMEDIATION_TOKEN  A separate PAT/fine-grained token with
+#                             contents:write + pull-requests:write, for the
+#                             Accept/remediate job. Must NOT be the default
+#                             GITHUB_TOKEN: commits pushed with GITHUB_TOKEN
+#                             don't trigger other workflow runs, and the
+#                             review job must never hold write scope.
+#
+# Nothing else is needed: GITHUB_TOKEN is supplied to the review/lifecycle
+# jobs automatically, scoped by the `permissions:` block below.
+
+name: AI Security Gate
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  issue_comment:
+    types: [created]                    # /spa accept <id> on the PR conversation
+  pull_request_review_comment:
+    types: [created]                    # "apply fix" reply on an inline finding
+
+# The caller's permissions are the ceiling; the reusable workflow narrows
+# each job (review/lifecycle get contents: read, only remediate gets write).
+permissions:
+  contents: write
+  pull-requests: write
+  security-events: write
+
+jobs:
+  security:
+    # Add `needs: [sonar, trivy]` here if the called review should wait for
+    # scanner jobs in this same workflow (they must run before the reusable
+    # workflow starts for their artifacts to be downloadable).
+    #
+    # This one line replaces the whole hand-rolled shape:
+    #   - actions/checkout@v4 (+ fetch-depth / no ref depending on the event)
+    #   - the action step for review, remediate, or lifecycle
+    #   - every job-level `if:` and permissions block
+    uses: <owner>/security-pipeline-agent/.github/workflows/spa.yml@main
+    # Explicit forwarding: only these three secrets reach the called
+    # workflow, and the list doubles as documentation of what to create.
+    # `secrets: inherit` also works, but forwards every caller secret.
+    secrets:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+      GITHUB_REMEDIATION_TOKEN: ${{ secrets.GITHUB_REMEDIATION_TOKEN }}

@@ -10,7 +10,7 @@ inputs:
     required: false
     default: "review"
   branch:
-    description: "remediate only: branch to push the committed fix to."
+    description: "remediate only, optional: branch to push the committed fix to. Omit it on GitHub -- the action resolves the triggering comment's PR head itself. Only needed by older consumer workflows that pre-checkout a ref and pass it through."
     required: false
     default: ""
   github-remediation-token:
@@ -75,7 +75,9 @@ runs:
     # is passed as an SPA_* env var instead, since this static args: list
     # can't conditionally include a review-only or remediate-only flag
     # depending on which command actually runs (cli.py's `_env()` is the
-    # single place that reads these back as CLI defaults).
+    # single place that reads these back as CLI defaults). SPA_BRANCH stays
+    # only for backwards compatibility: when it's unset, remediate resolves
+    # the triggering comment's PR head and checks it out itself.
     - ${{ inputs.command }}
     - --platform
     - github
@@ -92,9 +94,10 @@ runs:
     SPA_SARIF_OUT: ${{ inputs.sarif-out }}
     SPA_BRANCH: ${{ inputs.branch }}
 
-# Example workflow (review job only -- see templates/spa.yml for the full
-# review + remediation pair, and DESIGN.md §7.1 for the credential-split
-# rationale: this job's token is never contents:write):
+# Example workflow -- the full review -> accept/remediate -> lifecycle trio.
+# See DESIGN.md §7.1 for the credential-split rationale: the review job's
+# token is never contents:write, and the one write-scoped step is the single
+# `uses:` line in ai-security-accept.
 #
 # permissions:
 #   contents: read
@@ -132,11 +135,15 @@ runs:
 #       pull-requests: write
 #     runs-on: ubuntu-latest
 #     steps:
+#       # A generic checkout -- no `with: { ref: ... }`, unlike the old
+#       # hand-rolled job: the action resolves the triggering comment's PR
+#       # head and checks it out itself, so the whole remediate step below
+#       # collapses to one `uses:` line, same shape as the review job above.
 #       - uses: actions/checkout@v4
-#         with: { ref: ${{ github.event.issue.pull_request.head.ref || github.event.pull_request.head.ref }} }
-#       - run: pip install .
-#       - run: spa-agent remediate --platform github --branch ${{ github.head_ref }}
-#         env: { GITHUB_REMEDIATION_TOKEN: ${{ secrets.GITHUB_REMEDIATION_TOKEN }} }
+#       - uses: org/security-pipeline-agent@v1
+#         with:
+#           command: remediate
+#           github-remediation-token: ${{ secrets.GITHUB_REMEDIATION_TOKEN }}
 #       # Deliberately no re-run step here: the push above already triggers
 #       # ai-security-review via its own `pull_request: [synchronize]`
 #       # trigger, and that job recognizes its own fix commit (the
