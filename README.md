@@ -1,72 +1,42 @@
 # Security Pipeline Agent (AI Security Gate)
 
-A CI/CD-native agent that reviews a PR/MR's diff for security issues: it consumes your existing
-SonarQube/Trivy output, independently reasons about the diff using a versioned library of security
-skills (catching authz/business-logic/injection-via-logic issues those scanners structurally miss),
+A CI/CD-native agent that reviews a PR/MR for security issues. It consumes your existing
+SonarQube/Trivy output, independently reasons about the diff with a versioned library of security
+skills (catching authz, business-logic, and injection-via-logic issues scanners structurally miss),
 and feeds everything into a deterministic Policy Engine that decides whether the PR/MR can merge.
 
-See `docs/PRD.md` and `docs/DESIGN.md` for the full product/design rationale, and
-`docs/IMPLEMENTATION_PLAN.md` for how the codebase maps onto the phased build-out.
+- [Quickstart](#quickstart)
+- [What you'll see](#what-youll-see)
+- [Concepts](#concepts)
+- [Configuration](#configuration)
+- [Finding lifecycle and commands](#finding-lifecycle-and-commands)
+- [Troubleshooting and FAQ](#troubleshooting-and-faq)
+- [Artifacts](#artifacts)
+- [Full-scan baselines](#full-scan-baselines)
+- [Authoring a skill](#authoring-a-skill)
+- [Offline eval harness](#offline-eval-harness)
+- [Development](#development)
 
-## Status
-
-All phases through the plan's Phase 8 have working code, unit tests (`tests/unit`), and an
-end-to-end integration test against the canonical fixture repo (`tests/integration`).
-
-**Verified against real infrastructure**, not just mocked: run as an actual GitHub Actions Docker
-container action against a real private repo's real PR. Confirmed working end-to-end — correct
-diff-mode file selection against the PR's real base ref, all 12 skills firing and catching a planted
-vulnerability apiece (SQL injection, hardcoded secret, BOLA, SSRF, XSS, CORS misconfig, business-logic
-price-trust, vulnerable dependency, missing rate-limiting, TLS-disabled-by-default, root/floating-tag
-Dockerfile issues), correct severity ranking, correct policy gating in `blocking` mode, a posted PR
-comment, and a SARIF upload that degrades gracefully (rather than crashing the job) on a private repo
-without GitHub Advanced Security.
-
-A few things have **not** been verified against real infrastructure, and shouldn't be treated as done
-until they are:
-
-- **Live remediation accept → commit → re-trigger flow** (Phase 6): the write path, SHA-binding, the
-  negative credential-scope test, and the real `/spa accept` comment parsing are all verified
-  locally; the end-to-end Accept click on a real PR is not.
-- **Live image build/push/sign** (`.github/workflows/publish-image.yml`): valid YAML, never run
-  against a real AWS ECR registry + cosign/OIDC. Until it has, `action.yml` builds the image
-  directly from this repo's `Dockerfile` at whatever ref you reference (see Install, below) rather
-  than pulling a published tag.
-- **A real 30–50 historical-PR eval corpus** (Phase 7): `tests/eval/historical-prs/` currently ships
-  6 clearly-synthetic cases (see each file's `description`) standing in for the real corpus this
-  needs — that requires this org's actual PR history and known outcomes.
-- **Pilot repo selection and rollout** (Phase 8): picking 2–3 real pilot repos and running them
-  through shadow → advisory → blocking is an organizational decision, not something a tool can do for
-  you.
-
-### Known trade-offs from real-world testing
-
-- **The container runs as root**, not a dedicated non-root user. GitHub's `GITHUB_WORKSPACE` bind
-  mount was not reliably writable by an arbitrary non-root uid in practice (observed directly:
-  permission errors writing the SARIF/audit artifacts), and this agent genuinely needs to write
-  there, not just read. The container's own isolation (no shell/network beyond the LLM/platform APIs
-  it calls — `docs/DESIGN.md` §8) is the real security boundary, not the in-container uid.
-- **SARIF upload needs GitHub Advanced Security** to actually land on a private repo (a paid feature
-  for private repos). Without it, the upload 403s — this is now handled gracefully (a logged warning,
-  not a crashed job), but the Security tab won't populate; the PR comment and job summary still do.
-
-## Install
+## Quickstart
 
 ### GitHub
 
+The consumer side is one small workflow file. The reusable workflow owns the review, remediation,
+and lifecycle jobs, including the read-only-vs-write credential split.
+
 ```yaml
-# .github/workflows/spa.yml -- this is the whole consumer file.
+# .github/workflows/spa.yml
 name: AI Security Gate
 
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   issue_comment:
-    types: [created]                    # /spa accept <id> on the PR conversation
+    types: [created]                 # /spa accept|reject|ignore|exception <id>
   pull_request_review_comment:
-    types: [created]                    # "apply fix" reply on an inline finding
+    types: [created]                 # "apply fix" reply on an inline finding
 
-permissions:                            # the caller's ceiling; called jobs narrow it
+permissions:                         # caller ceiling; called jobs narrow it
   contents: write
   pull-requests: write
   security-events: write
@@ -80,46 +50,23 @@ jobs:
       GITHUB_REMEDIATION_TOKEN: ${{ secrets.GITHUB_REMEDIATION_TOKEN }}
 ```
 
-Everything else -- which event runs review vs remediate vs lifecycle, the read-only-vs-write
-credential split, the generic remediation checkout, and the action steps -- lives in the reusable
-workflow (`.github/workflows/spa.yml` in this repo). Consumers never copy or maintain those `if:`
-conditions. `templates/github-workflow.yml` is the same caller file ready to copy.
+`templates/github-workflow.yml` is the same file ready to copy. Only the triggers, the permission
+ceiling, and the secrets to forward are caller-side — GitHub requires the caller to declare them.
+Everything else lives in the reusable workflow (`.github/workflows/spa.yml` in this repo).
 
-Only these three things are unavoidably caller-side, because GitHub requires the caller to declare
-them: the trigger events, the maximum token permissions the called jobs may use, and the secrets to
-forward.
+Add these under **Settings → Secrets and variables → Actions**:
 
-`secrets: inherit` (or the explicit `secrets:` map above) only forwards secrets that already exist in
-the consumer's repo — neither creates them. Each consumer must add these under **Settings → Secrets
-and variables → Actions**:
+| Secret | Used by | Notes |
+|---|---|---|
+| `ANTHROPIC_API_KEY` or `DEEPSEEK_API_KEY` | review | The LLM reviewer key. Each consumer owns/pays for its own. |
+| `GITHUB_REMEDIATION_TOKEN` | remediate | A PAT/fine-grained token with `contents:write` + `pull-requests:write`. Must **not** be `GITHUB_TOKEN`: commits pushed with it don't trigger later workflow runs, and the review job must never hold write scope. |
 
-- **`ANTHROPIC_API_KEY`** (or `DEEPSEEK_API_KEY`) — the LLM reviewer key used by `review`.
-- **`GITHUB_REMEDIATION_TOKEN`** — a separate PAT/fine-grained token with `contents:write` +
-  `pull-requests:write`, used only by `remediate`. It must **not** be the default `GITHUB_TOKEN`:
-  commits pushed with `GITHUB_TOKEN` don't trigger other workflow runs, and the review job must
-  never hold write scope (`docs/DESIGN.md` §8).
+`GITHUB_TOKEN` needs no setup; the review and lifecycle jobs receive it automatically, narrowed by
+the caller's `permissions:` block.
 
-`GITHUB_TOKEN` itself needs no setup — it's supplied to the review/lifecycle jobs automatically,
-scoped by the caller's `permissions:` block.
-
-Two things that aren't obvious until you hit them:
-
-- **The action's repo must be public**, or referenced via a checked-out local path. GitHub Actions
-  cannot resolve `uses: owner/repo@ref` against a *different* private repository — it 404s with
-  "repository not found," not a permissions error. If you need the source private, check it out
-  explicitly with a PAT and reference it as `uses: ./security-pipeline-agent` instead.
-- **`@main` (not `@v1`) until a real release exists.** `action.yml`'s `image: "Dockerfile"` means
-  GitHub builds the image fresh from source at whatever ref you reference — no registry needed, just
-  slower per-run. Once `.github/workflows/publish-image.yml` has actually pushed a signed tag to
-  ECR, switch `image:` to that tag and both your caller and the reusable workflow's internal refs to
-  `@v1` together for a faster, pinned, reproducible run (see `docs/DESIGN.md` §9 on why a floating
-  tag isn't the end state). Note that ECR repositories are private by default, so consumers pulling
-  `docker://...` will need their own AWS pull credentials configured in the workflow — unlike a
-  public `ghcr.io` package.
-
-If you're not using the reusable workflow, `action.yml`'s trailing comment block shows the
-equivalent hand-rolled review + remediation + lifecycle jobs (the remediation job needs its own,
-narrower `GITHUB_REMEDIATION_TOKEN` — never the review job's token; see `docs/DESIGN.md` §8).
+Optional workflow inputs (for example `trivy-artifact`) and the exact job shape are documented in
+`.github/workflows/spa.yml`. If you prefer not to use the reusable workflow, `action.yml`'s trailing
+comment block shows the equivalent hand-rolled jobs.
 
 ### GitLab
 
@@ -139,9 +86,19 @@ ai-security-review:
     when: always
 ```
 
-GitLab has no Docker-container-action equivalent, so there's no build-from-source shortcut here —
-you need a real image reference (built from this repo's `Dockerfile` and pushed to a registry your
-runner can pull from) before this works.
+GitLab has no Docker-container-action equivalent, so build this repo's `Dockerfile` and push it to a
+registry your runner can pull from first.
+
+GitLab's review path is at parity for diff selection, inline discussions, the summary note, and the
+SARIF artifact. Two things are GitHub-first today:
+
+- **`/spa accept` needs a small webhook receiver.** GitLab does not expose the triggering note's
+  body/author as predefined CI variables, so a Note Hook receiver must set
+  `SPA_ACCEPT_FINDING_ID` / `SPA_ACCEPTING_USER` (and the patch comes from the comment marker)
+  before triggering `spa-agent remediate --platform gitlab --branch <branch>`.
+- **Job summary is an artifact, not a native UI.** GitLab has no step-summary equivalent;
+  `post_job_summary` writes `spa-job-summary.md` (configurable via `SPA_JOB_SUMMARY_PATH`) and
+  prints it to the job trace.
 
 ### Local / pre-commit
 
@@ -151,82 +108,258 @@ export ANTHROPIC_API_KEY=sk-ant-...   # or DEEPSEEK_API_KEY
 spa-agent review --repo . --mode diff --base main
 ```
 
-Run `spa-agent review --help`, `spa-agent remediate --help`, `spa-agent lifecycle --help`, and
-`spa-agent eval --help` for the full flag reference — every flag's help text names its `.spa.yml`
-equivalent and default.
+`spa-agent --version` prints the installed version. Every subcommand has `--help`:
+`review`, `remediate`, `lifecycle`, `eval`.
 
-## `.spa.yml` reference
+## What you'll see
 
-Copy `templates/spa.yml` to your repo root as `.spa.yml`. Put it (and the pinned image tag you
-reference in CI) behind branch protection / CODEOWNERS requiring security-team review to change —
-a PR shouldn't be able to loosen its own gate (`docs/DESIGN.md` §8).
+### Inline finding comment
 
-| Field              | Default                   | Meaning                                                                                                     |
-| ------------------- | ------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| `rollout_mode`      | `shadow`                  | `shadow` (runs, posts nothing, writes an audit artifact only) → `advisory` (posts, never fails the job) → `blocking` (posts and gates). Promote a repo purely by editing this field — no code changes. |
-| `fail_on`           | `high`                    | Minimum severity (`critical\|high\|medium\|low`) that can block, once `rollout_mode: blocking`. Ignored when `block_thresholds` is set.             |
-| `block_thresholds`  | unset                     | Opt-in alternative to `fail_on`: block once ANY severity's count of eligible findings meets/exceeds its threshold, e.g. `{critical: 1, high: 1, medium: 3, low: 8}` — 3 mediums block even though none individually clears a `high` floor. `.spa.yml`-only, no CLI flag. |
-| `require_evidence`  | `false`                   | A confirmed, blocking-eligible finding must also produce a regression test or survive an independent second-pass review, or it's downgraded to non-blocking (not dropped). |
-| `max_findings`      | unset (no cap)            | Hard cap on findings reported per run, keeping the highest-severity ones; the skip count is always logged. |
-| `exceptions_path`   | `.spa-exceptions.json`    | A JSON map of `{finding_fingerprint: {approved_by, justification, expires}}`; an approved, unexpired entry suppresses blocking for that exact finding only. |
-| `review_fork_prs`   | `false`                   | A fork PR trigger still exposes this job's API keys to a job about to send that fork's content to an LLM (`docs/DESIGN.md` §8). Left unresolved by design in `docs/PRD.md` §10 — default is to refuse (routed through the same fail-open/fail-closed handling as any other internal error) until a repo opts in. |
+The verdict comes first, the flagged line is shown, and long rationale/evidence/fixes are collapsed
+so one finding can't take over the PR thread.
 
-Every CLI flag (`--fail-on`, `--rollout-mode`, `--require-evidence`/`--no-require-evidence`,
-`--max-findings`, `--exceptions-path`) overrides the matching `.spa.yml` field when explicitly
-passed — `--require-evidence` is the one that can override in either direction (`--no-require-evidence`
-forces it off even when `.spa.yml` sets `require_evidence: true`); the others only ever tighten what
-`.spa.yml` says, since there's no "unset a severity floor" equivalent. Omit a flag to use whatever
-`.spa.yml` says (or the defaults above, for a repo with no `.spa.yml` at all).
+````markdown
+🔴 **CRITICAL** · 🚫 blocking — SQL injection
+
+**Flagged code**
+
+```python
+query = "SELECT * FROM users WHERE name = '%s'" % username
+```
+
+**Why:** `username` is interpolated into the query without parameter binding.
+
+**🔧 Suggested fix**
+
+```diff
+--- a/api/db.py
++++ b/api/db.py
+@@ -5,1 +5,1 @@
+-query = "SELECT * FROM users WHERE name = '%s'" % username
++cursor.execute("SELECT * FROM users WHERE name = ?", (username,))
+```
+
+---
+_injection/injection.sqli ([CWE-89](https://cwe.mitre.org/data/definitions/89.html))_
+
+_Reply **apply fix** to apply this fix; the merge gate stays blocked until a new commit re-verifies it._
+
+_Commands: `/spa accept <id>` · `/spa reject <id>` · `/spa ignore <id>` · `/spa exception <id> <reason>`._
+````
+
+A finding that doesn't block is labelled `ℹ️ advisory`; a would-be blocker in `shadow`/`advisory`
+mode is labelled `ℹ️ would block`, so the comment never implies enforcement that didn't happen.
+
+### PR/MR summary comment
+
+One updatable comment per PR/MR, with one row per finding. This layout is intentionally stable.
+
+```markdown
+<!-- spa-agent:summary -->
+## Security Pipeline Agent Review
+
+**❌ Blocked**
+
+| Severity | Scanner/Skill | File | Rule | CWE | Message |
+|---|---|---|---|---|---|
+| 🔴 critical 🚫 | injection | `api/db.py:5` | `injection.sqli` | [CWE-89](https://cwe.mitre.org/data/definitions/89.html) | SQL injection |
+
+1 finding(s) are blocking this merge.
+```
+
+### Step summary / terminal report
+
+Same content, rendered for the surface:
+
+- **GitHub step summary / piped output (Markdown):** a `## ✅ Passed` or `## ❌ Blocked` banner at the
+  top, a compact metrics line, severity sections, clickable `file:line` links, and a **Next steps**
+  block. Long rationale/evidence/fixes collapse behind `<details>`, and the skipped-file list caps at
+  20 unless `--verbose` is passed.
+- **Real terminal (color):** colored verdict and severity headings, indented code/fix/evidence
+  blocks.
+
+```text
+Security Pipeline Agent — FAIL
+
+Reviewed 12 file(s) in /repo
+14 API calls · 3 skills · 48,201 in / 6,113 out tokens
+Scanners: SonarQube 2 · Trivy 1
+
+CRITICAL · 1
+api/db.py:5-5 🚫 blocking (injection/injection.sqli) [CWE-89]
+  SQL injection
+  Why: user input reaches the query
+  Flagged code:
+    query = '%s' % username
+  Suggested fix:
+    -query = '%s' % username
+    +cursor.execute(query, (username,))
+
+Policy decision: FAIL (1 blocking finding(s))
+```
+
+## Concepts
+
+### Rollout modes
+
+Start new repos in `shadow`, promote to `advisory`, then `blocking` once the signal is trusted
+(PRD.md §11).
+
+| Mode | Posts comments/SARIF? | Fails the job on a blocking finding? | Best for |
+|---|---|---|---|
+| `shadow` | No | No | Measuring precision on a new repo; only the audit artifact is written. |
+| `advisory` | Yes | No | Letting developers see findings without blocking merges. |
+| `blocking` | Yes | Yes | Real enforcement. |
+
+`blocking_findings` always records the would-be blocking set regardless of mode, so shadow-mode
+audit artifacts are still useful.
+
+### Findings and fingerprints
+
+Every finding gets a stable fingerprint (`Finding.id`) from its skill/rule + file + normalized code
+snippet. Line numbers are deliberately excluded so unrelated reformatting doesn't create a new
+finding. Supressed findings stay in the audit trail but never block.
+
+### Credential split
+
+The review job is read-only: `pull-requests:write` for comments, `security-events:write` for SARIF,
+never `contents:write`. Only the separate remediation job holds write scope, under
+`GITHUB_REMEDIATION_TOKEN`. This is a structural boundary, not a convention: the remediation adapter
+does not implement the review adapter's interface.
 
 ### Fail-open / fail-closed
 
-If the agent itself errors (a missing/corrupt Sonar or Trivy report, a git failure, an LLM API
-error, or a detected fork PR with `review_fork_prs: false`), behavior depends on `rollout_mode`:
-`shadow`/`advisory` fail **open** (exit 0, with a visible warning posted via the platform adapter if
-one's configured) since there's nothing being gated on yet; `blocking` fails **closed** (exit
-non-zero) since an outage shouldn't silently let an unreviewed PR through once a repo actually
-relies on the gate.
+If the agent itself errors (missing/corrupt scanner output, git failure, LLM API error, or a fork PR
+with `review_fork_prs: false`), behavior follows the rollout mode:
 
-### Cost/latency guardrails
+- `shadow` / `advisory` → fail **open** (exit 0, visible warning).
+- `blocking` → fail **closed** (exit 2), so an outage can't silently let an unreviewed PR through.
 
-`--max-findings`, `--timeout-seconds`, and `--max-total-tokens` each cap a different dimension of a
-run (count, wall-clock, token spend); whichever is hit first stops the LLM review pass, cancels
-whatever hadn't started yet, and logs an explicit skip count in the run's stats — never a silent
-truncation.
+## Configuration
 
-## Finding lifecycle (Accept / Reject / Ignore / Request-exception)
+### `.spa.yml` reference
 
-A PR/MR comment `/spa <action> <finding_id> [justification]` drives the developer-facing lifecycle
-(`docs/PRD.md` FR11):
+Copy `templates/spa.yml` to the repo root. Put it (and the pinned image tag) behind branch protection
+/ CODEOWNERS requiring security-team review — a PR shouldn't be able to loosen its own gate.
 
-- **`/spa accept <finding_id>`**, or replying **`apply fix`** directly on a finding's inline PR
-  comment — both are picked up by the separate, write-scoped Remediation job (`spa-agent
-  remediate`): applies the finding's SHA-bound suggested fix, or refuses and requests regeneration
-  if the branch moved since the fix was generated. On GitHub this reads the real triggering comment
-  from the Actions event payload; on GitLab it needs a small webhook-receiver of your own to set
-  `SPA_ACCEPT_FINDING_ID`/`SPA_ACCEPTING_USER` first (GitLab doesn't expose a note-triggered
-  pipeline's comment body as a predefined CI variable the way GitHub does).
+| Field | Default | Meaning |
+|---|---|---|
+| `rollout_mode` | `shadow` | `shadow` → `advisory` → `blocking`. Promote by editing this one field. |
+| `fail_on` | `high` | Lowest severity (`critical\|high\|medium\|low`) that blocks once `rollout_mode: blocking`. Ignored when `block_thresholds` is set. |
+| `block_thresholds` | unset | Opt-in alternative to `fail_on`: block once any severity's count meets/exceeds its threshold, e.g. `{critical: 1, high: 1, medium: 3, low: 8}`. `.spa.yml`-only. |
+| `require_evidence` | `false` | A blocking-eligible finding must produce a regression test or survive an independent second-pass review, or it is downgraded to non-blocking (not dropped). |
+| `max_findings` | unset (no cap) | Hard cap on reported findings, keeping the highest-severity ones. The skip count is always logged. |
+| `exceptions_path` | `.spa-exceptions.json` | JSON map of `{finding_fingerprint: {approved_by, justification, expires}}`; an approved, unexpired entry removes blocking for that exact finding. |
+| `review_fork_prs` | `false` | A fork PR exposes this job's API keys to untrusted content. Default is to refuse, routed through fail-open/fail-closed, until a repo deliberately opts in. |
 
-  The fix is pushed straight to the PR branch but the review job deliberately does **not**
-  auto-re-run afterward: it recognizes its own commit (the `Spa-Finding-Id:` trailer) and skips,
-  leaving the merge gate exactly as blocked as it was. Push a new commit (an empty one works) to
-  trigger the real re-scan that actually clears it — re-running the *same* job via the platform's
-  "re-run" button reuses the identical commit and will skip again.
-- **`/spa reject <finding_id>`** / **`/spa ignore <finding_id>`** — picked up by `spa-agent
-  lifecycle` (read-only; shares the Review job's `pull-requests: write` comment scope, never needs
-  write credentials): records the decision to `.spa-lifecycle.json` and posts an acknowledgment.
-- **`/spa exception <finding_id> <justification>`** — same as above, plus appends a *pending* entry
-  to `.spa-pending-exceptions.json` for a designated security approver to review and promote into
-  the real `exceptions_path` file; this command never grants the exception itself.
+CLI flags (`--fail-on`, `--rollout-mode`, `--require-evidence`/`--no-require-evidence`,
+`--max-findings`, `--exceptions-path`) override the matching `.spa.yml` field when explicitly
+passed. `--require-evidence` is the one that can override in either direction; the others only
+tighten what `.spa.yml` says.
+
+### Useful review flags
+
+| Flag | Effect |
+|---|---|
+| `--format text\|markdown\|json` | Choose the stdout report. Default: `text` on a TTY, `markdown` when piped. |
+| `--color` / `--no-color` | Force ANSI on/off. Default: on only for a TTY, and off when `NO_COLOR` is set. |
+| `-q` / `--quiet` | Suppress progress lines; the final report still prints. |
+| `-v` / `--verbose` | Show every skipped file, not just the first 20. |
+| `--timeout-seconds` | Wall-clock cap on the LLM pass; unstarted calls are cancelled with a logged skip count. |
+| `--max-total-tokens` | Token cap with the same logged-skip behavior. |
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Success, including fail-open in `shadow`/`advisory`. |
+| `1` | Policy failure (a blocking finding in `blocking` mode). |
+| `2` | Usage/input error, or fail-closed internal error in `blocking` mode. |
+| `3` | Stale patch: the branch moved since the fix was generated; nothing was applied. |
+
+### Action outputs
+
+For downstream steps (`${{ steps.review.outputs.* }}`):
+
+| Output | Meaning |
+|---|---|
+| `passed` | `"true"` when the Policy Engine passed. |
+| `findings-count` | Visible findings (suppressed excluded). |
+| `blocking-count` | Findings that block the merge in `blocking` mode. |
+
+## Finding lifecycle and commands
+
+A PR/MR comment `/spa <action> <finding_id> [justification]` drives the lifecycle (PRD.md FR11).
+The commands are also listed in each inline comment's footer.
+
+| Command | Where it runs | What happens |
+|---|---|---|
+| `/spa accept <id>` or reply **apply fix** | Write-scoped remediation job | Applies the finding's SHA-bound suggested fix. If the branch moved, refuses with exit 3 and asks for a fresh **apply fix** reply. |
+| `/spa reject <id>` | Read-only lifecycle job | Records the decision in `.spa-lifecycle.json` and acknowledges. No code changes. |
+| `/spa ignore <id>` | Read-only lifecycle job | Same as reject, with an "ignore" audit entry. |
+| `/spa exception <id> <reason>` | Read-only lifecycle job | Records a *pending* exception in `.spa-pending-exceptions.json`. A security approver still has to promote it into `exceptions_path`; the command never grants the exception itself. |
+
+Accept pushes the fix to the PR branch, but the review job deliberately does **not** auto re-run
+afterward: it recognizes its own commit (`Spa-Finding-Id:` trailer) and skips, leaving the gate
+exactly as blocked as it was. Push a new commit (an empty one works) to trigger the real re-scan that
+clears it. Re-running the same job reuses the identical commit and skips again.
+
+## Troubleshooting and FAQ
+
+**The action 404s with "repository not found."**
+GitHub Actions cannot resolve `uses: owner/repo@ref` against a different *private* repository. Make
+the action repo public, or check it out with a PAT and reference it as `uses: ./security-pipeline-agent`.
+
+**SARIF upload 403s on a private repo.**
+GitHub Advanced Security is a paid feature for private repos. The run now degrades gracefully: the
+PR comment and job summary still post, and the job does not crash. The Security tab just stays empty.
+
+**Remediation committed nothing / didn't trigger a workflow.**
+Use `GITHUB_REMEDIATION_TOKEN`, not `GITHUB_TOKEN`. Commits pushed with the default token do not
+trigger later workflow runs, and the review job is intentionally read-only.
+
+**A fork PR was refused.**
+That's the default (`review_fork_prs: false`). A fork trigger still exposes this job's secrets to
+untrusted content. Opt in only if you accept that risk.
+
+**"Skipping automatic re-review: HEAD is a fix this agent just applied."**
+Expected. Push a new commit (an empty one works) to force a real re-scan. The gate intentionally does
+not flip green on the agent's own fix commit.
+
+**"No changed files found for the requested diff range."**
+In CI, diff mode needs the PR base SHA. The built-in adapters supply it from the webhook/CI
+environment; a hand-rolled workflow that doesn't use them may need `--base`.
+
+**A scanner report is missing or malformed.**
+That's an internal error: fail-open in `shadow`/`advisory`, fail-closed (exit 2) in `blocking`. Check
+the artifact name/path passed to `--sonar-report` / `--trivy-report` / `trivy-artifact`.
+
+**The report has no colors in CI logs.**
+By default color is on only for a real TTY. Use `--format text --color` if you want ANSI in a piped
+log.
+
+## Artifacts
+
+Every run can emit machine-readable output:
+
+| Artifact | Flag / env | Notes |
+|---|---|---|
+| Audit JSON | `--json-out`, or `spa-audit.json` under a platform adapter | Stable shape: `file_count`, `stats`, `skipped`, `decision`, `findings`. Also available on stdout with `--format json`. |
+| SARIF 2.1.0 | `--sarif-out` / `SPA_SARIF_OUT` | Uploaded by the GitHub adapter when `security-events:write` is available; written as a GitLab artifact otherwise. |
+| Lifecycle log | `.spa-lifecycle.json` | Append-only reject/ignore/exception decisions. |
+| Pending exceptions | `.spa-pending-exceptions.json` | Approver queue for `/spa exception`. |
+| Baseline | `.spa-baseline.json` | Full-scan known-findings baseline (see below). |
+| Job summary | `spa-job-summary.md` (GitLab) | GitLab parity for GitHub's step summary. |
+
+Treat the JSON/SARIF shapes as stable integration points; field additions are additive.
 
 ## Full-scan baselines
 
 Pass `--commit-baseline` (full-scan mode only) to commit and push `.spa-baseline.json` when it
-changes. A full-scan CI job runs on a fresh checkout every time — without this, the baseline is lost
-between runs and every run re-reports pre-existing findings as new (`docs/DESIGN.md` §6 expects this
-file committed). This is a narrow, deterministic write (one tool-generated JSON fingerprint file,
-never an LLM-produced patch) — a different risk profile from the Remediation job's write path, not a
-substitute for it; it still needs a checkout with push access.
+changes. A full-scan CI job runs on a fresh checkout every time; without this, the baseline is lost
+between runs and every run re-reports pre-existing findings as new. This is a narrow, deterministic
+write (one tool-generated JSON fingerprint file, never an LLM-produced patch) and still needs a
+checkout with push access.
 
 ## Authoring a skill
 
@@ -236,36 +369,32 @@ Each skill is a single `skills/<name>/SKILL.md`: YAML frontmatter plus a markdow
 ---
 name: my-skill
 applies_to:
-  - "**/*.py" # fnmatch glob(s) against the repo-relative path; selects which changed
-  - "**/config/**" # files trigger this skill (src/spa/skills/registry.py)
+  - "**/*.py"          # fnmatch glob(s) against repo-relative paths
+  - "**/config/**"     # files that trigger this skill (src/spa/skills/registry.py)
 ---
 
 # My Skill
 
 ## What to inspect
-## What constitutes a vulnerability
-(cite a CWE ID per finding)
+## What constitutes a vulnerability   (cite a CWE ID per finding)
 ## Evidence required
 ## Acceptable remediation patterns
 ## Examples
 ## False-positive conditions
 ```
 
-All sections after the heading are free text injected directly into the review system prompt
-(`src/spa/triage/prompts.py`) — look at an existing skill (e.g. `skills/secrets/SKILL.md`) for the
-level of detail that keeps false positives down. No code changes are needed to add a skill; bump the
-image tag once it ships, since skills are versioned with the image, not read from the repo under
-review (`docs/DESIGN.md` §2.4).
+Everything after the heading is injected directly into the review system prompt
+(`src/spa/triage/prompts.py`). See `skills/secrets/SKILL.md` for the level of detail that keeps false
+positives down. Skills ship with the image, not with the repo under review — bump the image tag when
+you change one.
 
 ## Offline eval harness
 
 `spa-agent eval` runs every case in `tests/eval/historical-prs/` through the real reviewer (so it
-needs a real LLM credential) and reports precision/recall/noise/cost/latency/injection-resistance.
-It's wired into `.github/workflows/eval.yml` on a weekly schedule (and manual dispatch), not every
-commit, to control cost. Pass `--baseline`/`--save-report` to turn it into a release gate: it exits
-non-zero if precision or injection resistance regressed versus the saved baseline. Add more cases by
-dropping additional `.json` files (same shape as the existing ones) into that directory — no code
-changes needed.
+needs a real LLM credential) and reports precision/recall/noise/cost/latency/injection resistance.
+It runs on a weekly schedule (`.github/workflows/eval.yml`), not every commit. Pass
+`--baseline`/`--save-report` to turn it into a release gate: it exits non-zero if precision or
+injection resistance regressed. Add cases by dropping more `.json` files into that directory.
 
 ## Development
 
@@ -276,8 +405,35 @@ pytest                 # unit + integration suites -- no live API calls
 ruff check . && black --check .
 ```
 
-Release images are built, Trivy-scanned, and cosign-signed (keyless, via GitHub's OIDC) on every
-`v*` tag push — see `.github/workflows/publish-image.yml`.
+## Status and known trade-offs
 
-enough that rewriting it is low-cost, scrub the value out of every commit that ever held it (e.g.
-`git filter-repo --replace-text`) and force-push — don't rely on a cosmetic follow-up commit alone.
+All phases through the plan's Phase 8 have working code, unit tests (`tests/unit`), and an
+end-to-end integration test against the canonical fixture repo (`tests/integration`).
+
+Verified against real infrastructure: run as an actual GitHub Actions Docker container action against
+a real private repo's PR, with correct diff-mode file selection, all skills firing, correct severity
+ranking, policy gating in `blocking` mode, a posted PR comment, and a SARIF upload that degrades
+gracefully without GitHub Advanced Security.
+
+Not yet verified against real infrastructure:
+
+- **Live remediation accept → commit → re-trigger flow.** The write path, SHA binding, credential
+  scope, and `/spa accept` parsing are verified locally; the end-to-end click on a real PR is not.
+- **Live image publish/sign.** `.github/workflows/publish-image.yml` is valid YAML but has not run
+  against a real registry + cosign/OIDC setup. Until it has, `action.yml` references the published
+  Docker Hub image (`nck03/guardian-secure-code:latest`) rather than a signed release tag.
+- **A real 30–50 historical-PR eval corpus.** `tests/eval/historical-prs/` ships synthetic stand-in
+  cases; a real corpus needs this org's PR history and known outcomes.
+- **Pilot rollout.** Choosing 2–3 pilot repos and moving them through shadow → advisory → blocking
+  is an organizational decision.
+
+Known trade-offs:
+
+- **The container runs as root.** GitHub's `GITHUB_WORKSPACE` bind mount was not reliably writable
+  by an arbitrary non-root uid, and the agent genuinely needs to write there. The container's own
+  isolation is the real security boundary, not the in-container uid.
+- **SARIF upload needs GitHub Advanced Security on private repos.** Without it the upload is skipped
+  with a warning; comments and the job summary still work.
+
+See `docs/PRD.md`, `docs/DESIGN.md`, and `docs/IMPLEMENTATION_PLAN.md` for the full product/design
+rationale.

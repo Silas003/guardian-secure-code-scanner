@@ -119,6 +119,51 @@ def test_inline_comment_does_not_invite_apply_fix_without_a_suggested_fix():
     assert "apply fix" not in body.lower()
 
 
+def test_inline_comment_fences_the_flagged_code_with_a_language_hint():
+    body = build_inline_comment(_finding(), "deadbeef")
+
+    assert "**Flagged code**" in body
+    assert "```python\nquery = '%s' % username\n```" in body
+
+
+def test_inline_comment_labels_a_blocking_finding():
+    body = build_inline_comment(_finding(), "deadbeef", blocking=True, rollout_mode="blocking")
+
+    assert "🚫 blocking" in body
+
+
+def test_inline_comment_labels_a_non_blocking_finding_as_advisory():
+    body = build_inline_comment(_finding(), "deadbeef", blocking=False, rollout_mode="blocking")
+
+    assert "ℹ️ advisory" in body
+    assert "🚫" not in body
+
+
+def test_inline_comment_says_would_block_outside_blocking_mode():
+    body = build_inline_comment(_finding(), "deadbeef", blocking=True, rollout_mode="shadow")
+
+    assert "ℹ️ would block" in body
+
+
+def test_inline_comment_lists_the_slash_commands_once_in_its_footer():
+    body = build_inline_comment(_finding(), "deadbeef")
+
+    for command in ("/spa accept", "/spa reject", "/spa ignore", "/spa exception"):
+        assert command in body
+    assert body.count("/spa accept") == 1
+
+
+def test_inline_comment_collapses_evidence_in_a_details_block():
+    finding = _finding().model_copy(
+        update={"triage": _finding().triage.model_copy(update={"evidence": "pytest -q passes"})}
+    )
+
+    body = build_inline_comment(finding, "deadbeef")
+
+    assert "<details><summary>Evidence</summary>" in body
+    assert "```text\npytest -q passes\n```" in body
+
+
 def test_summary_table_includes_a_cwe_column():
     finding = _finding(cwe="CWE-89")
 

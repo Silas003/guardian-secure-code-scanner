@@ -97,7 +97,14 @@ class GitLabAdapter:
         diff_refs = self._get_diff_refs()
         discussions_url = f"/projects/{self.project_id}/merge_requests/{self.mr_iid}/discussions"
         for f in inline:
-            payload: dict = {"body": build_inline_comment(f, self.sha)}
+            payload: dict = {
+                "body": build_inline_comment(
+                    f,
+                    self.sha,
+                    blocking=f.id in decision.blocking_findings,
+                    rollout_mode=rollout_mode,
+                )
+            }
             if diff_refs is not None:
                 payload["position"] = {
                     "position_type": "text",

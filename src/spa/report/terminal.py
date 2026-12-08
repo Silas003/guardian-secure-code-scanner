@@ -1,13 +1,20 @@
 from __future__ import annotations
 
 import json
-import re
-from collections import Counter
 from pathlib import Path
 
 from spa.finding import Finding, PolicyDecision
 from spa.orchestrator import ReviewRun
-from spa.report.comments import SEVERITY_EMOJI, cwe_link
+from spa.report.comments import (
+    SEVERITY_EMOJI,
+    STATUS_BLOCKED,
+    STATUS_PASSED,
+    cwe_link,
+    finding_marker_label,
+    language_for,
+    looks_like_unified_diff,
+    markdown_code_block,
+)
 
 SEVERITY_COLOR = {
     "critical": "\033[1;31m",
@@ -20,150 +27,242 @@ PASS_COLOR = "\033[1;32m"
 FAIL_COLOR = "\033[1;31m"
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
 
-_LANGUAGE_BY_SUFFIX = {
-    ".py": "python",
-    ".ts": "ts",
-    ".tsx": "tsx",
-    ".js": "js",
-    ".jsx": "jsx",
-    ".go": "go",
-    ".rb": "ruby",
-    ".java": "java",
-    ".kt": "kotlin",
-    ".rs": "rust",
-    ".php": "php",
-    ".cs": "csharp",
-    ".sh": "bash",
-    ".yml": "yaml",
-    ".yaml": "yaml",
-    ".json": "json",
-    ".md": "markdown",
-    ".sql": "sql",
-    ".tf": "hcl",
-    ".html": "html",
-    ".css": "css",
-}
 _SUGGESTED_FIX_COLLAPSE_LINES = 30
+_RATIONALE_COLLAPSE_CHARS = 600
+_SKIPPED_LIMIT = 20
 
 
-def _looks_like_unified_diff(text: str) -> bool:
-    diff_lines = text.splitlines()
-    has_hunk = any(line.startswith("@@") for line in diff_lines)
-    has_file_headers = any(line.startswith("--- ") for line in diff_lines) and any(
-        line.startswith("+++ ") for line in diff_lines
+def _plural(count: int, word: str) -> str:
+    return f"{count} {word}{'' if count == 1 else 's'}"
+
+
+def _blob_url(
+    repo_url: str | None, commit_sha: str | None, platform: str | None, path: str, line: int
+) -> str | None:
+    """A clickable `file:line` link for Markdown surfaces, when the adapter
+    knows both the repository URL and the commit under review. Local runs
+    deliberately get no link rather than a broken one."""
+    if not repo_url or not commit_sha:
+        return None
+    base = repo_url.rstrip("/")
+    if platform == "gitlab":
+        return f"{base}/-/blob/{commit_sha}/{path}#L{line}"
+    return f"{base}/blob/{commit_sha}/{path}#L{line}"
+
+
+def _location(
+    finding: Finding,
+    *,
+    markdown: bool,
+    platform: str | None,
+    repo_url: str | None,
+    commit_sha: str | None,
+) -> str:
+    location = f"{finding.file}:{finding.line_start}-{finding.line_end}"
+    if not markdown:
+        return location
+    url = _blob_url(repo_url, commit_sha, platform, finding.file, finding.line_start)
+    return f"[`{location}`]({url})" if url else f"`{location}`"
+
+
+def _should_collapse(text: str) -> bool:
+    return len(text) > _RATIONALE_COLLAPSE_CHARS or len(text.splitlines()) > 6
+
+
+def _render_finding_markdown(
+    finding: Finding,
+    decision: PolicyDecision,
+    *,
+    rollout_mode: str | None,
+    platform: str | None,
+    repo_url: str | None,
+    commit_sha: str | None,
+) -> list[str]:
+    gate = finding_marker_label(finding.id in decision.blocking_findings, rollout_mode)
+    gate_suffix = f" · {gate}" if gate else ""
+    location = _location(
+        finding,
+        markdown=True,
+        platform=platform,
+        repo_url=repo_url,
+        commit_sha=commit_sha,
     )
-    return has_hunk or has_file_headers
-
-
-def _language_for(path: str) -> str:
-    return _LANGUAGE_BY_SUFFIX.get(Path(path).suffix.lower(), "")
-
-
-def _markdown_code_block(text: str, language: str = "") -> list[str]:
-    text = text.strip("\n")
-    longest_run = max((len(match) for match in re.findall(r"`+", text)), default=0)
-    fence = "`" * max(3, longest_run + 1)
-    return [f"{fence}{language}", *text.splitlines(), fence]
-
-
-def _render_finding_markdown(finding: Finding, decision: PolicyDecision) -> list[str]:
-    blocking = " 🚫" if finding.id in decision.blocking_findings else ""
-    location = f"`{finding.file}:{finding.line_start}-{finding.line_end}`"
-    lines = [f"**{location}**{blocking} — {finding.message}", ""]
+    lines = [f"**{location}**{gate_suffix} — {finding.message}", ""]
     meta = f"`{finding.skill or finding.scanner}/{finding.rule_id}`"
     cwe = cwe_link(finding.cwe)
     if cwe:
         meta += f" · {cwe}"
     lines.extend([meta, ""])
     if finding.triage.rationale:
-        lines.extend([f"**Why:** {finding.triage.rationale}", ""])
+        rationale = finding.triage.rationale.strip()
+        if _should_collapse(rationale):
+            lines.extend(["<details><summary>Why</summary>", "", rationale, "", "</details>", ""])
+        else:
+            lines.extend([f"**Why:** {rationale}", ""])
     if finding.code_snippet:
         snippet = finding.code_snippet.strip().splitlines()[0][:160]
-        lines.extend(["**Code**", ""])
-        lines.extend(_markdown_code_block(snippet, _language_for(finding.file)))
-        lines.append("")
+        lines.extend(
+            [
+                "**Flagged code**",
+                "",
+                markdown_code_block(snippet, language_for(finding.file)),
+                "",
+            ]
+        )
     if finding.triage.suggested_fix:
         fix = finding.triage.suggested_fix.strip("\n")
-        language = "diff" if _looks_like_unified_diff(fix) else "text"
-        block = _markdown_code_block(fix, language)
+        language = "diff" if looks_like_unified_diff(fix) else "text"
+        block = markdown_code_block(fix, language)
         line_count = len(fix.splitlines())
         if line_count <= _SUGGESTED_FIX_COLLAPSE_LINES:
-            lines.extend(["**🔧 Suggested fix**", ""])
-            lines.extend(block)
+            lines.extend(["**🔧 Suggested fix**", "", block, ""])
         else:
-            lines.extend([f"<details><summary>🔧 Suggested fix ({line_count} lines)</summary>", ""])
-            lines.extend(block)
-            lines.extend(["", "</details>"])
-        lines.append("")
+            lines.extend(
+                [
+                    f"<details><summary>🔧 Suggested fix ({line_count} lines)</summary>",
+                    "",
+                    block,
+                    "",
+                    "</details>",
+                    "",
+                ]
+            )
+    if finding.triage.evidence:
+        lines.extend(
+            [
+                "<details><summary>Evidence</summary>",
+                "",
+                markdown_code_block(finding.triage.evidence, "text"),
+                "",
+                "</details>",
+                "",
+            ]
+        )
     return lines
 
 
-def _render_finding_terminal(finding: Finding, decision: PolicyDecision) -> list[str]:
+def _render_finding_terminal(
+    finding: Finding, decision: PolicyDecision, *, rollout_mode: str | None
+) -> list[str]:
     location = f"{finding.file}:{finding.line_start}-{finding.line_end}"
-    blocking = " 🚫" if finding.id in decision.blocking_findings else ""
+    gate = finding_marker_label(finding.id in decision.blocking_findings, rollout_mode)
+    gate_suffix = f" {gate}" if gate else ""
     cwe_suffix = f" [{finding.cwe}]" if finding.cwe else ""
-    lines = [
-        f"{location}{blocking} ({finding.skill or finding.scanner}/{finding.rule_id}){cwe_suffix}"
-    ]
+    source = finding.skill or finding.scanner
+    lines = [f"{location}{gate_suffix} ({source}/{finding.rule_id}){cwe_suffix}"]
     lines.append(f"  {finding.message}")
     if finding.triage.rationale:
         lines.append(f"  Why: {finding.triage.rationale}")
     if finding.code_snippet:
         snippet = finding.code_snippet.strip().splitlines()[0][:160]
-        lines.extend(["  Code:", f"    {snippet}"])
+        lines.extend(["  Flagged code:", f"    {snippet}"])
     if finding.triage.suggested_fix:
         lines.append("  Suggested fix:")
         for line in finding.triage.suggested_fix.strip("\n").splitlines():
+            lines.append(f"    {line}" if line else "")
+    if finding.triage.evidence:
+        lines.append("  Evidence:")
+        for line in finding.triage.evidence.strip("\n").splitlines():
             lines.append(f"    {line}" if line else "")
     lines.append("")
     return lines
 
 
-def format_report(
-    run: ReviewRun, repo_root: Path, color: bool = True, rollout_mode: str | None = None
-) -> str:
-    """`color=False` strips every ANSI escape (severity + PASS/FAIL) --
-    needed for any surface that renders this as Markdown/HTML rather than a
-    real terminal (e.g. GitHub's GITHUB_STEP_SUMMARY), where raw escape
-    codes show up as either invisible noise or literal garbage characters
-    instead of color.
+def _metrics_line(stats: dict) -> str:
+    parts = [
+        _plural(stats.get("calls", 0), "API call"),
+        _plural(stats.get("skills_run", 0), "skill"),
+    ]
+    input_tokens = stats.get("input_tokens", 0)
+    output_tokens = stats.get("output_tokens", 0)
+    if input_tokens or output_tokens:
+        parts.append(f"{input_tokens:,} in / {output_tokens:,} out tokens")
+    return " · ".join(parts)
 
-    `rollout_mode` is only used to make the final status line legible: in
+
+def _scanners_line(stats: dict) -> str | None:
+    parts = []
+    if "sonarqube_findings" in stats:
+        parts.append(f"SonarQube {stats['sonarqube_findings']}")
+    if "trivy_findings" in stats:
+        parts.append(f"Trivy {stats['trivy_findings']}")
+    return "Scanners: " + " · ".join(parts) if parts else None
+
+
+def _status_detail(decision: PolicyDecision, rollout_mode: str | None) -> str:
+    blocking_count = len(decision.blocking_findings)
+    if blocking_count and rollout_mode is not None and rollout_mode != "blocking":
+        return (
+            f"{blocking_count} finding(s) would block in `blocking` mode -- currently "
+            f"`{rollout_mode}`, nothing is enforced yet"
+        )
+    return f"{blocking_count} blocking finding(s)"
+
+
+def _next_steps(decision: PolicyDecision, rollout_mode: str | None) -> list[str]:
+    if decision.passed:
+        return ["- No action needed. Findings, if any, are recorded for the audit trail."]
+    if rollout_mode is not None and rollout_mode != "blocking":
+        return [
+            f"- This run is `{rollout_mode}`, so nothing is enforced yet. Review the findings and",
+            "  promote the repo to `blocking` once the signal is trusted.",
+        ]
+    return [
+        "- Fix the blocking findings above, push a commit, and this review re-runs.",
+        "- To apply a suggested fix, reply **apply fix** on its inline comment.",
+    ]
+
+
+def format_report(
+    run: ReviewRun,
+    repo_root: Path,
+    color: bool = True,
+    rollout_mode: str | None = None,
+    *,
+    verbose: bool = False,
+    platform: str | None = None,
+    repo_url: str | None = None,
+    commit_sha: str | None = None,
+) -> str:
+    """`color=False` renders Markdown without any ANSI escapes -- needed for
+    any surface that renders this as Markdown/HTML rather than a real
+    terminal (e.g. GitHub's GITHUB_STEP_SUMMARY), where raw escape codes
+    show up as invisible noise or literal garbage instead of color.
+
+    The verdict is emitted first (top banner) and repeated with detail at
+    the bottom, so a developer sees pass/fail before scrolling through
+    findings.
+
+    `rollout_mode` is only used to make the status line legible: in
     shadow/advisory mode `passed` is always true regardless of findings
     (DESIGN.md §2.7), so "PASS (9 blocking finding(s))" on its own reads
-    like a contradiction rather than "nothing's enforced yet.\" """
+    like a contradiction rather than "nothing's enforced yet." """
     reset = RESET if color else ""
+    markdown = not color
+    passed = run.decision.passed
     lines: list[str] = []
-    lines.append(f"Security Pipeline Agent — reviewed {run.file_count} file(s) in {repo_root}")
-    lines.append(
-        f"Skills run: {run.stats.get('skills_run', 0)} | API calls: {run.stats.get('calls', 0)} | "
-        f"tokens in/out: {run.stats.get('input_tokens', 0)}/{run.stats.get('output_tokens', 0)}"
-    )
-    if "sonarqube_findings" in run.stats or "trivy_findings" in run.stats:
-        lines.append(
-            f"SonarQube findings: {run.stats.get('sonarqube_findings', 0)} | "
-            f"Trivy findings: {run.stats.get('trivy_findings', 0)}"
-        )
+
+    if markdown:
+        lines.append(f"## {STATUS_PASSED if passed else STATUS_BLOCKED} — Security Pipeline Agent")
+    else:
+        status_color = PASS_COLOR if passed else FAIL_COLOR
+        status = "PASS" if passed else "FAIL"
+        lines.append(f"Security Pipeline Agent — {status_color}{status}{reset}")
+    lines.append("")
+    lines.append(f"Reviewed {run.file_count} file(s) in {repo_root}")
+    lines.append(_metrics_line(run.stats))
+    scanners = _scanners_line(run.stats)
+    if scanners:
+        lines.append(scanners)
     if "new_findings" in run.stats:
         lines.append(
-            f"Baseline: {run.stats['new_findings']} new | "
+            f"Baseline: {run.stats['new_findings']} new · "
             f"{run.stats.get('known_findings', 0)} already known"
         )
     if run.stats.get("parse_failures"):
         lines.append(
             f"Warning: {run.stats['parse_failures']} finding(s) returned by the model "
             "could not be parsed and were dropped."
-        )
-
-    visible = [f for f in run.findings if not f.suppressed]
-    if visible:
-        counts = Counter(f.severity for f in visible)
-        lines.append(
-            "Findings: "
-            + ", ".join(
-                f"{counts[s]} {s}" for s in ("critical", "high", "medium", "low") if counts[s]
-            )
-            + f" ({len(visible)} total)"
         )
     lines.append("")
 
@@ -184,34 +283,45 @@ def format_report(
             lines.append("")
             for finding in sorted(group, key=lambda f: (f.file, f.line_start)):
                 if color:
-                    lines.extend(_render_finding_terminal(finding, run.decision))
+                    lines.extend(
+                        _render_finding_terminal(finding, run.decision, rollout_mode=rollout_mode)
+                    )
                 else:
-                    lines.extend(_render_finding_markdown(finding, run.decision))
+                    lines.extend(
+                        _render_finding_markdown(
+                            finding,
+                            run.decision,
+                            rollout_mode=rollout_mode,
+                            platform=platform,
+                            repo_url=repo_url,
+                            commit_sha=commit_sha,
+                        )
+                    )
 
     if run.skipped:
+        shown = run.skipped if verbose else run.skipped[:_SKIPPED_LIMIT]
         lines.append(f"Skipped ({len(run.skipped)}):")
-        for path, reason in run.skipped[:20]:
+        for path, reason in shown:
             lines.append(f"  - {path}: {reason}")
-        if len(run.skipped) > 20:
-            lines.append(f"  ... and {len(run.skipped) - 20} more")
+        remaining = len(run.skipped) - len(shown)
+        if remaining:
+            lines.append(f"  ... and {remaining} more (use --verbose to show all)")
         lines.append("")
 
-    status = "PASS" if run.decision.passed else "FAIL"
-    status_color = (PASS_COLOR if run.decision.passed else FAIL_COLOR) if color else ""
-    blocking_count = len(run.decision.blocking_findings)
-    if blocking_count and rollout_mode is not None and rollout_mode != "blocking":
-        detail = (
-            f"{blocking_count} finding(s) would block in `blocking` mode -- currently "
-            f"`{rollout_mode}`, nothing is enforced yet"
-        )
-    else:
-        detail = f"{blocking_count} blocking finding(s)"
+    status_color = (PASS_COLOR if passed else FAIL_COLOR) if color else ""
+    status = "PASS" if passed else "FAIL"
+    detail = _status_detail(run.decision, rollout_mode)
     lines.append(f"Policy decision: {status_color}{status}{reset} ({detail})")
+
+    if markdown:
+        lines.append("")
+        lines.append("**Next steps**")
+        lines.extend(_next_steps(run.decision, rollout_mode))
     return "\n".join(lines)
 
 
-def write_json_artifact(run: ReviewRun, path: Path) -> None:
-    payload = {
+def json_payload(run: ReviewRun) -> dict:
+    return {
         "file_count": run.file_count,
         "stats": run.stats,
         "skipped": run.skipped,
@@ -221,4 +331,7 @@ def write_json_artifact(run: ReviewRun, path: Path) -> None:
         },
         "findings": [json.loads(f.model_dump_json()) for f in run.findings],
     }
-    path.write_text(json.dumps(payload, indent=2))
+
+
+def write_json_artifact(run: ReviewRun, path: Path) -> None:
+    path.write_text(json.dumps(json_payload(run), indent=2))

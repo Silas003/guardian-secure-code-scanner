@@ -1,20 +1,89 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from pathlib import Path
 
+from spa import __version__
 from spa.baseline import DEFAULT_BASELINE_FILENAME, commit_and_push_baseline
 from spa.config import load_config
-from spa.orchestrator import run_review
+from spa.orchestrator import ReviewRun, run_review
 from spa.repo_scan import get_head_commit_message
 from spa.report.sarif import build_sarif
-from spa.report.terminal import format_report, write_json_artifact
+from spa.report.terminal import format_report, json_payload, write_json_artifact
 from spa.sources.llm_skill_reviewer import DEFAULT_CONCURRENCY
 
 DEFAULT_SKILLS_DIR = Path(__file__).resolve().parents[2] / "skills"
 DEFAULT_AUDIT_ARTIFACT_FILENAME = "spa-audit.json"
+
+EXIT_SUCCESS = 0
+EXIT_POLICY_FAILURE = 1
+EXIT_USAGE = 2
+EXIT_STALE_PATCH = 3
+
+ERROR_PREFIX = "spa-agent: error:"
+WARNING_PREFIX = "spa-agent: warning:"
+INTERNAL_ERROR_PREFIX = "spa-agent: internal error:"
+
+
+def _resolve_color(flag: bool | None) -> bool:
+    """Color only when the user asked for it, or stdout is a real terminal
+    and the standard NO_COLOR opt-out isn't set -- piping the report to a
+    file/log must not leave ANSI escapes behind."""
+    if flag is not None:
+        return flag
+    return sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def _report_format(args: argparse.Namespace) -> str:
+    if args.format is not None:
+        return args.format
+    return "text" if _resolve_color(args.color) else "markdown"
+
+
+def _report_color(args: argparse.Namespace, report_format: str) -> bool:
+    """`--format text --no-color` is a legal combination (plain text without
+    escapes), so the explicit color flag wins over the format's default."""
+    return report_format == "text" and _resolve_color(args.color)
+
+
+def _report_link_context(adapter: object | None) -> tuple[str | None, str | None, str | None]:
+    """(platform, repo_url, commit_sha) for turning `file:line` text into a
+    clickable link on Markdown surfaces. Local runs get no link rather than
+    a broken one."""
+    if adapter is None:
+        return None, None, None
+    platform = getattr(adapter, "name", None)
+    if platform == "github":
+        repository = getattr(adapter, "repository", None)
+        sha = getattr(adapter, "pr_head_sha", None) or getattr(adapter, "sha", None)
+        url = f"https://github.com/{repository}" if repository else None
+        return platform, url, sha
+    if platform == "gitlab":
+        return platform, os.environ.get("CI_PROJECT_URL"), getattr(adapter, "sha", None)
+    return platform, None, None
+
+
+def _write_github_outputs(run: ReviewRun) -> None:
+    """Expose counts to downstream workflow steps (`steps.review.outputs.*`).
+    `GITHUB_OUTPUT` is absent outside Actions, so this is a no-op locally."""
+    path = os.environ.get("GITHUB_OUTPUT")
+    if not path:
+        return
+    visible = [f for f in run.findings if not f.suppressed]
+    values = {
+        "passed": "true" if run.decision.passed else "false",
+        "findings-count": str(len(visible)),
+        "blocking-count": str(len(run.decision.blocking_findings)),
+    }
+    try:
+        with open(path, "a") as fh:
+            for key, value in values.items():
+                fh.write(f"{key}={value}\n")
+    except OSError as exc:
+        print(f"{WARNING_PREFIX} could not write GITHUB_OUTPUT: {exc}", file=sys.stderr)
 
 
 def _env(name: str) -> str | None:
@@ -137,6 +206,30 @@ def _add_review_parser(subparsers: argparse._SubParsersAction) -> None:
         help="Hard cap on total input+output tokens across the LLM review pass; same "
         "logged-skip behavior as --timeout-seconds",
     )
+    parser.add_argument(
+        "--format",
+        choices=["text", "markdown", "json"],
+        default=None,
+        help="stdout report format (default: text on a TTY, markdown when piped)",
+    )
+    parser.add_argument(
+        "--color",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Force ANSI color on/off (default: on for a TTY unless NO_COLOR is set)",
+    )
+    parser.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        help="Suppress progress lines; the final report is still printed",
+    )
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Show every skipped file instead of the first 20",
+    )
 
 
 def _add_remediate_parser(subparsers: argparse._SubParsersAction) -> None:
@@ -176,17 +269,17 @@ def _run_remediate(args: argparse.Namespace) -> None:
         adapter = GitLabRemediationAdapter(repo_root=repo_root)
         if not args.branch:
             print(
-                "spa-agent: error: --branch (or $SPA_BRANCH) is required for "
+                f"{ERROR_PREFIX} --branch (or $SPA_BRANCH) is required for "
                 "remediate --platform gitlab",
                 file=sys.stderr,
             )
-            sys.exit(2)
+            sys.exit(EXIT_USAGE)
         branch = args.branch
 
     accept_event = adapter.get_accept_event()
     if not accept_event.finding_id:
-        print("spa-agent: error: no finding id for this Accept event", file=sys.stderr)
-        sys.exit(2)
+        print(f"{ERROR_PREFIX} no finding id for this Accept event", file=sys.stderr)
+        sys.exit(EXIT_USAGE)
 
     # Decoded straight from the PR/MR comment thread itself -- never a
     # separate CI artifact a different, independently-triggered job would
@@ -194,24 +287,29 @@ def _run_remediate(args: argparse.Namespace) -> None:
     patch = adapter.get_patch()
     if patch is None:
         print(
-            f"spa-agent: error: no pending patch found for finding {accept_event.finding_id}",
+            f"{ERROR_PREFIX} no pending patch found for finding {accept_event.finding_id}",
             file=sys.stderr,
         )
-        sys.exit(2)
+        sys.exit(EXIT_USAGE)
 
     if not is_patch_current(patch, accept_event.head_sha):
         adapter.post_comment(
             "The branch moved since this fix was generated (patch targets "
-            f"`{patch.target_sha[:8]}`, HEAD is now `{accept_event.head_sha[:8]}`). "
-            "Regenerating instead of applying a stale patch."
+            f"`{patch.target_sha[:8]}`, HEAD is now `{accept_event.head_sha[:8]}`), so it "
+            "was not applied. Reply **apply fix** again on the finding to regenerate it "
+            "against the current head, or push the fix manually."
         )
-        print("spa-agent: patch is stale; regeneration requested, not applied", file=sys.stderr)
-        sys.exit(3)
+        print(
+            f"{ERROR_PREFIX} patch is stale; nothing was applied. Reply **apply fix** again "
+            "on the finding to regenerate it, or push the fix manually.",
+            file=sys.stderr,
+        )
+        sys.exit(EXIT_STALE_PATCH)
 
     result = adapter.commit_patch(patch, branch)
     adapter.trigger_rerun()
     print(f"spa-agent: committed accepted fix as {result.sha} ({result.url})")
-    sys.exit(0)
+    sys.exit(EXIT_SUCCESS)
 
 
 def _add_lifecycle_parser(subparsers: argparse._SubParsersAction) -> None:
@@ -255,11 +353,10 @@ def _run_lifecycle(args: argparse.Namespace) -> None:
 
     if command is None or command.action not in ("reject", "ignore", "exception"):
         print(
-            "spa-agent: error: no reject/ignore/exception command found in the triggering "
-            "comment",
+            f"{ERROR_PREFIX} no reject/ignore/exception command found in the triggering " "comment",
             file=sys.stderr,
         )
-        sys.exit(2)
+        sys.exit(EXIT_USAGE)
 
     user = event.user or "unknown"
     today = date.today()
@@ -272,9 +369,24 @@ def _run_lifecycle(args: argparse.Namespace) -> None:
         log_path, command.finding_id, command.action, user, command.justification, today
     )
 
-    acknowledgment = (
-        f"Recorded **{command.action}** for finding `{command.finding_id}` (by @{user})."
-    )
+    if command.action == "exception":
+        acknowledgment = (
+            f"Recorded **exception request** for finding `{command.finding_id}` (by @{user}). "
+            "A security approver still has to approve it; the merge gate stays blocked until "
+            "they do."
+        )
+    elif command.action == "ignore":
+        acknowledgment = (
+            f"Recorded **ignore** for finding `{command.finding_id}` (by @{user}). It stays in "
+            "the audit log. Push a commit that fixes it to clear the gate."
+        )
+    else:
+        acknowledgment = (
+            f"Recorded **reject** for finding `{command.finding_id}` (by @{user}). No code was "
+            "changed. Push a commit that fixes it to clear the gate, or reply **apply fix** on "
+            "its inline comment to use the suggested fix."
+        )
+
     if command.action == "exception":
         pending_path = (
             Path(args.pending_exceptions)
@@ -284,7 +396,6 @@ def _run_lifecycle(args: argparse.Namespace) -> None:
         request_exception(
             pending_path, command.finding_id, user, command.justification or "", today
         )
-        acknowledgment += " A security approver needs to review and approve this request."
 
     if args.platform == "github":
         from spa.adapters.github import GitHubAdapter
@@ -297,7 +408,7 @@ def _run_lifecycle(args: argparse.Namespace) -> None:
     adapter.post_comment(acknowledgment)
 
     print(f"spa-agent: {acknowledgment}")
-    sys.exit(0)
+    sys.exit(EXIT_SUCCESS)
 
 
 DEFAULT_EVAL_CASES_DIR = Path(__file__).resolve().parents[2] / "tests" / "eval" / "historical-prs"
@@ -334,8 +445,8 @@ def _run_eval(args: argparse.Namespace) -> None:
         client = build_client()
         report = run_harness(client, Path(args.skills_dir), Path(args.cases_dir))
     except RuntimeError as exc:
-        print(f"spa-agent: error: {exc}", file=sys.stderr)
-        sys.exit(2)
+        print(f"{ERROR_PREFIX} {exc}", file=sys.stderr)
+        sys.exit(EXIT_USAGE)
     print(json.dumps(asdict(report), indent=2))
 
     if args.save_report:
@@ -347,9 +458,9 @@ def _run_eval(args: argparse.Namespace) -> None:
             failures = check_regression(report, baseline)
             if failures:
                 for failure in failures:
-                    print(f"spa-agent: eval regression: {failure}", file=sys.stderr)
-                sys.exit(1)
-    sys.exit(0)
+                    print(f"{ERROR_PREFIX} eval regression: {failure}", file=sys.stderr)
+                sys.exit(EXIT_POLICY_FAILURE)
+    sys.exit(EXIT_SUCCESS)
 
 
 def _fail_open_or_closed(exc: Exception, adapter: object | None, rollout_mode: str) -> None:
@@ -359,7 +470,7 @@ def _fail_open_or_closed(exc: Exception, adapter: object | None, rollout_mode: s
     nothing to gate on yet in those modes -- but once a repo relies on
     `blocking`, an outage must fail closed rather than silently letting an
     unreviewed PR through. Always exits -- never returns."""
-    warning = f"spa-agent: internal error: {exc}"
+    warning = f"{INTERNAL_ERROR_PREFIX} {exc}"
     print(warning, file=sys.stderr)
     if adapter is not None:
         # This reporting step itself must never crash the fail-open/
@@ -372,19 +483,30 @@ def _fail_open_or_closed(exc: Exception, adapter: object | None, rollout_mode: s
                 f"Rollout mode: `{rollout_mode}`."
             )
         except Exception as summary_exc:
-            print(f"spa-agent: warning: post_job_summary failed: {summary_exc}", file=sys.stderr)
+            print(
+                f"{WARNING_PREFIX} post_job_summary failed: {summary_exc}",
+                file=sys.stderr,
+            )
     if rollout_mode == "blocking":
-        print("spa-agent: failing closed (rollout_mode: blocking)", file=sys.stderr)
-        sys.exit(2)
+        print(f"{ERROR_PREFIX} failing closed (rollout_mode: blocking)", file=sys.stderr)
+        sys.exit(EXIT_USAGE)
     print(
-        f"spa-agent: failing open (rollout_mode: {rollout_mode}) -- exiting 0 despite the error",
+        f"{WARNING_PREFIX} failing open (rollout_mode: {rollout_mode}) -- exiting 0 despite "
+        "the error",
         file=sys.stderr,
     )
-    sys.exit(0)
+    sys.exit(EXIT_SUCCESS)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(prog="spa-agent")
+    parser = argparse.ArgumentParser(
+        prog="spa-agent",
+        epilog=(
+            "Exit codes: 0 success, 1 policy failure, 2 usage/input or fail-closed internal "
+            "error, 3 stale patch."
+        ),
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     subparsers = parser.add_subparsers(dest="command")
     _add_review_parser(subparsers)
     _add_remediate_parser(subparsers)
@@ -491,8 +613,11 @@ def main() -> None:
                 try:
                     adapter.post_job_summary(message)
                 except Exception as exc:
-                    print(f"spa-agent: warning: post_job_summary failed: {exc}", file=sys.stderr)
-            sys.exit(1 if rollout_mode == "blocking" else 0)
+                    print(
+                        f"{WARNING_PREFIX} post_job_summary failed: {exc}",
+                        file=sys.stderr,
+                    )
+            sys.exit(EXIT_POLICY_FAILURE if rollout_mode == "blocking" else EXIT_SUCCESS)
 
     try:
         # Fork-PR safety (DESIGN.md §8): a fork PR trigger still exposes
@@ -508,6 +633,10 @@ def main() -> None:
                 "(set review_fork_prs: true in .spa.yml to override)"
             )
 
+        on_progress = None
+        if not args.quiet:
+            on_progress = lambda msg: print(msg, flush=True)  # noqa: E731
+
         run = run_review(
             repo_root=repo_root,
             mode=mode,
@@ -516,7 +645,7 @@ def main() -> None:
             fail_on=args.fail_on if args.fail_on is not None else config.fail_on,
             skills_dir=Path(args.skills_dir),
             concurrency=args.concurrency,
-            on_progress=lambda msg: print(msg, flush=True),
+            on_progress=on_progress,
             sonar_report=Path(args.sonar_report) if args.sonar_report else None,
             trivy_report=Path(args.trivy_report) if args.trivy_report else None,
             baseline_path=baseline_path,
@@ -537,8 +666,25 @@ def main() -> None:
     except RuntimeError as exc:
         _fail_open_or_closed(exc, adapter, rollout_mode)
 
+    platform, repo_url, commit_sha = _report_link_context(adapter)
+    report_format = _report_format(args)
     print()
-    print(format_report(run, repo_root, rollout_mode=rollout_mode))
+    if report_format == "json":
+        print(json.dumps(json_payload(run), indent=2))
+    else:
+        print(
+            format_report(
+                run,
+                repo_root,
+                color=_report_color(args, report_format),
+                rollout_mode=rollout_mode,
+                verbose=args.verbose,
+                platform=platform,
+                repo_url=repo_url,
+                commit_sha=commit_sha,
+            )
+        )
+    _write_github_outputs(run)
 
     # Audit artifact (DESIGN.md §2.8): every run writes one. Locally this is
     # opt-in via --json-out; under a CI platform it's unconditional, since in
@@ -552,7 +698,10 @@ def main() -> None:
             write_json_artifact(run, json_out)
             print(f"\nWrote JSON artifact to {json_out}")
         except OSError as exc:
-            print(f"spa-agent: warning: could not write JSON artifact: {exc}", file=sys.stderr)
+            print(
+                f"{WARNING_PREFIX} could not write JSON artifact: {exc}",
+                file=sys.stderr,
+            )
 
     if args.commit_baseline and mode == "full":
         _, baseline_commit_message = commit_and_push_baseline(
@@ -590,7 +739,15 @@ def main() -> None:
             ),
             (
                 lambda: adapter.post_job_summary(
-                    format_report(run, repo_root, color=False, rollout_mode=rollout_mode)
+                    format_report(
+                        run,
+                        repo_root,
+                        color=False,
+                        rollout_mode=rollout_mode,
+                        platform=platform,
+                        repo_url=repo_url,
+                        commit_sha=commit_sha,
+                    )
                 ),
                 "post_job_summary",
             ),
@@ -598,9 +755,9 @@ def main() -> None:
             try:
                 action()
             except Exception as exc:
-                print(f"spa-agent: warning: {label} failed: {exc}", file=sys.stderr)
+                print(f"{WARNING_PREFIX} {label} failed: {exc}", file=sys.stderr)
 
-    sys.exit(0 if run.decision.passed else 1)
+    sys.exit(EXIT_SUCCESS if run.decision.passed else EXIT_POLICY_FAILURE)
 
 
 if __name__ == "__main__":

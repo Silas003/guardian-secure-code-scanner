@@ -3,14 +3,72 @@ from __future__ import annotations
 import base64
 import json
 import re
+from pathlib import Path
 
 from spa.finding import Finding, PolicyDecision
 
 SUMMARY_MARKER = "<!-- spa-agent:summary -->"
 SEVERITY_EMOJI = {"critical": "🔴", "high": "🟠", "medium": "🟡", "low": "🔵"}
+STATUS_PASSED = "✅ Passed"
+STATUS_BLOCKED = "❌ Blocked"
+BLOCKING_MARKER = "🚫"
+ADVISORY_MARKER = "ℹ️"
+
+_LANGUAGE_BY_SUFFIX = {
+    ".py": "python",
+    ".ts": "ts",
+    ".tsx": "tsx",
+    ".js": "js",
+    ".jsx": "jsx",
+    ".go": "go",
+    ".rb": "ruby",
+    ".java": "java",
+    ".kt": "kotlin",
+    ".rs": "rust",
+    ".php": "php",
+    ".cs": "csharp",
+    ".sh": "bash",
+    ".yml": "yaml",
+    ".yaml": "yaml",
+    ".json": "json",
+    ".md": "markdown",
+    ".sql": "sql",
+    ".tf": "hcl",
+    ".html": "html",
+    ".css": "css",
+}
 
 _CWE_NUMBER_RE = re.compile(r"(\d+)")
 _PATCH_MARKER_RE = re.compile(r"<!--\s*spa-agent:patch:(\S+?)\s*-->")
+
+
+def language_for(path: str) -> str:
+    """Best-effort fenced-code language hint from a file suffix."""
+    return _LANGUAGE_BY_SUFFIX.get(Path(path).suffix.lower(), "")
+
+
+def markdown_code_block(text: str, language: str = "") -> str:
+    """Fence arbitrary text for Markdown/HTML surfaces, widening the fence
+    when the content itself contains backtick runs so the block can't be
+    closed early."""
+    body = text.strip("\n")
+    longest_run = max((len(match) for match in re.findall(r"`+", body)), default=0)
+    fence = "`" * max(3, longest_run + 1)
+    return f"{fence}{language}\n{body}\n{fence}"
+
+
+def finding_marker_label(blocking: bool | None, rollout_mode: str | None) -> str:
+    """The per-finding gate label shared by inline comments and the terminal
+    report: a blocking finding outside `blocking` mode is phrased as
+    "would block" so a shadow/advisory run never looks like it enforced
+    something it didn't."""
+    if blocking is True:
+        if rollout_mode in ("shadow", "advisory"):
+            return f"{ADVISORY_MARKER} would block"
+        return f"{BLOCKING_MARKER} blocking"
+    if blocking is False:
+        return f"{ADVISORY_MARKER} advisory"
+    return ""
 
 
 def cwe_link(cwe: str | None) -> str:
@@ -125,7 +183,7 @@ def decode_patch_marker(comment_body: str) -> dict | None:
 _SUGGESTED_FIX_COLLAPSE_LINES = 30
 
 
-def _looks_like_unified_diff(text: str) -> bool:
+def looks_like_unified_diff(text: str) -> bool:
     """`suggested_fix` is *supposed* to be a `git apply`-able unified diff
     (triage/prompts.py), but a model occasionally returns prose instead.
     Only highlight as `diff` when it actually has diff structure, so the
@@ -144,10 +202,8 @@ def _suggested_fix_section(suggested_fix: str) -> list[str]:
     prose (and `-` bullets / `---` rules mangle the layout). Long patches
     are collapsed so one finding can't take over the whole PR thread."""
     fix = suggested_fix.strip("\n")
-    longest_run = max((len(match) for match in re.findall(r"`+", fix)), default=0)
-    fence = "`" * max(3, longest_run + 1)
-    language = "diff" if _looks_like_unified_diff(fix) else "text"
-    block = f"{fence}{language}\n{fix}\n{fence}"
+    language = "diff" if looks_like_unified_diff(fix) else "text"
+    block = markdown_code_block(fix, language)
 
     line_count = len(fix.splitlines())
     if line_count <= _SUGGESTED_FIX_COLLAPSE_LINES:
@@ -162,21 +218,50 @@ def _suggested_fix_section(suggested_fix: str) -> list[str]:
     ]
 
 
-def build_inline_comment(finding: Finding, head_sha: str) -> str:
+def build_inline_comment(
+    finding: Finding,
+    head_sha: str,
+    *,
+    blocking: bool | None = None,
+    rollout_mode: str | None = None,
+) -> str:
     """Body for a single deduplicated inline comment on the exact flagged
-    line (DESIGN.md §2.8)."""
+    line (DESIGN.md §2.8).
+
+    The verdict first, evidence second: the flagged line is shown right
+    under the summary, rationale/evidence can be collapsed, and the reply
+    commands live in one compact footer instead of a paragraph that
+    dominates short comments."""
     emoji = SEVERITY_EMOJI.get(finding.severity, "")
-    lines = [f"{emoji} **{finding.severity.upper()}** — {finding.message}", ""]
+    gate = finding_marker_label(blocking, rollout_mode)
+    gate_suffix = f" · {gate}" if gate else ""
+    lines = [f"{emoji} **{finding.severity.upper()}**{gate_suffix} — {finding.message}", ""]
+    if finding.code_snippet:
+        snippet = finding.code_snippet.strip().splitlines()[0][:160]
+        lines.extend(
+            [
+                "**Flagged code**",
+                "",
+                markdown_code_block(snippet, language_for(finding.file)),
+                "",
+            ]
+        )
     if finding.triage.rationale:
         lines.extend([f"**Why:** {finding.triage.rationale}", ""])
     if finding.triage.suggested_fix:
         lines.extend(_suggested_fix_section(finding.triage.suggested_fix))
         lines.append("")
     if finding.triage.evidence:
-        lines.append(
-            f"<details><summary>Evidence</summary>\n\n```\n{finding.triage.evidence}\n```\n\n</details>"
+        lines.extend(
+            [
+                "<details><summary>Evidence</summary>",
+                "",
+                markdown_code_block(finding.triage.evidence, "text"),
+                "",
+                "</details>",
+                "",
+            ]
         )
-        lines.append("")
     while lines[-1] == "":
         lines.pop()
     lines.append("\n---")
@@ -184,8 +269,12 @@ def build_inline_comment(finding: Finding, head_sha: str) -> str:
     lines.append(f"_{finding.scanner}/{finding.rule_id}{cwe_suffix}_")
     if finding.triage.suggested_fix:
         lines.append(
-            "\n_Reply **apply fix** to this comment to have the suggested fix applied to this "
-            "PR automatically (the merge gate stays blocked until a new commit re-verifies it)._"
+            "\n_Reply **apply fix** to apply this fix; the merge gate stays blocked until a new "
+            "commit re-verifies it._"
         )
+    lines.append(
+        "_Commands: `/spa accept <id>` · `/spa reject <id>` · `/spa ignore <id>` · "
+        "`/spa exception <id> <reason>`._"
+    )
     lines.append(finding_marker(finding, head_sha))
     return "\n".join(lines)

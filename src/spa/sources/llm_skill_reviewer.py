@@ -156,7 +156,9 @@ def run_skill_based_review(
         return findings, stats
 
     if on_progress is not None:
-        on_progress(f"Planned {len(work_items)} API call(s) across {concurrency} worker(s)")
+        on_progress(
+            f"Reviewing: planned {len(work_items)} API call(s) across {concurrency} worker(s)"
+        )
 
     files_reviewed_by_skill: dict[str, set[str]] = {}
     total = len(work_items)
@@ -189,7 +191,7 @@ def run_skill_based_review(
             if on_progress is not None:
                 label = "+".join(sorted(skill_names_in_scope))
                 on_progress(
-                    f"[{completed}/{total}] {label}: "
+                    f"Reviewing [{completed}/{total}] {label}: "
                     f"{len(item.chunk_files)} file(s) -> {len(result.findings)} finding(s)"
                 )
 
@@ -255,11 +257,17 @@ def run_skill_based_review(
             stats["calls_skipped"] = skipped
             stats["stopped_reason"] = stopped_reason
             if on_progress is not None:
-                on_progress(f"Stopped early ({stopped_reason}): {skipped} call(s) skipped")
+                on_progress(
+                    f"Reviewing stopped early ({stopped_reason}): {skipped} call(s) skipped"
+                )
         # cancel_futures stops queued-but-not-started calls immediately on error
         # (e.g. a credential failure on the first call) instead of burning
         # through the rest of a many-call run with a client we know is broken.
         executor.shutdown(wait=False, cancel_futures=True)
+
+    if on_progress is not None and stopped_reason is None:
+        elapsed = time.monotonic() - start_time
+        on_progress(f"Reviewing complete in {elapsed:.1f}s ({stats['calls']} call(s))")
 
     for skill_name, files in files_reviewed_by_skill.items():
         stats["skills_run"] += 1

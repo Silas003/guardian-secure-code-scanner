@@ -171,7 +171,9 @@ def run_review(
         findings.extend(sonar_findings)
         stats["sonarqube_findings"] = len(sonar_findings)
         if on_progress is not None:
-            on_progress(f"SonarQube: {len(sonar_findings)} finding(s) from {sonar_report}")
+            on_progress(
+                f"Scanning: SonarQube -> {len(sonar_findings)} finding(s) from {sonar_report}"
+            )
 
     if trivy_report is not None:
         raw_trivy = _collect_source(TrivySource(trivy_report), context)
@@ -179,7 +181,7 @@ def run_review(
         findings.extend(trivy_findings)
         stats["trivy_findings"] = len(trivy_findings)
         if on_progress is not None:
-            on_progress(f"Trivy: {len(trivy_findings)} finding(s) from {trivy_report}")
+            on_progress(f"Scanning: Trivy -> {len(trivy_findings)} finding(s) from {trivy_report}")
 
     if sonar_report is not None or trivy_report is not None:
         findings = triage_scanner_findings(client, findings, content_by_file)
@@ -188,7 +190,9 @@ def run_review(
     if capped:
         stats["findings_capped"] = capped
         if on_progress is not None:
-            on_progress(f"max_findings cap reached: skipped {capped} lowest-severity finding(s)")
+            on_progress(
+                f"Policy: max_findings cap reached, skipped {capped} lowest-severity finding(s)"
+            )
 
     findings = ensure_evidence_for_findings(client, findings, content_by_file, require_evidence)
 

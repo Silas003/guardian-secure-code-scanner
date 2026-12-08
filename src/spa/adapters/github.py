@@ -117,7 +117,16 @@ class GitHubAdapter:
         if not inline:
             return
         comments = [
-            {"path": f.file, "line": f.line_end, "body": build_inline_comment(f, self.pr_head_sha)}
+            {
+                "path": f.file,
+                "line": f.line_end,
+                "body": build_inline_comment(
+                    f,
+                    self.pr_head_sha,
+                    blocking=f.id in decision.blocking_findings,
+                    rollout_mode=rollout_mode,
+                ),
+            }
             for f in inline
         ]
         self._client.post(

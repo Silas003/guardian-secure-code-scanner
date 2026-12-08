@@ -6,27 +6,27 @@ author: "security-pipeline-agent"
 
 inputs:
   command:
-    description: "Subcommand to run: 'review' (default) or 'remediate' (write-scoped; DESIGN.md §2.9 -- give it github-remediation-token, never github-token, when set to remediate)."
+    description: "What to run: 'review' (default, read-only) or 'remediate' (applies an accepted fix; requires github-remediation-token)."
     required: false
     default: "review"
   branch:
-    description: "remediate only, optional: branch to push the committed fix to. Omit it on GitHub -- the action resolves the triggering comment's PR head itself. Only needed by older consumer workflows that pre-checkout a ref and pass it through."
+    description: "remediate only, optional. Omit on GitHub: the action resolves the triggering comment's PR head itself. Only set it for older workflows that pre-checkout a ref."
     required: false
     default: ""
   github-remediation-token:
-    description: "remediate only: write-scoped token (repo contents:write + pull-requests:write). Must be a real PAT/fine-grained token, never the default GITHUB_TOKEN -- GitHub won't let commits pushed with it trigger other workflow runs."
+    description: "remediate only. A write-scoped PAT (contents:write + pull-requests:write), never the default GITHUB_TOKEN (commits it pushes do not trigger later workflow runs)."
     required: false
     default: ""
   mode:
-    description: "diff (PR) or full (scheduled/merge-to-main). Auto-detected from the GitHub event if omitted."
+    description: "diff (review a PR) or full (scheduled / merge-to-main scan). Detected from the GitHub event when omitted."
     required: false
     default: ""
   fail-on:
-    description: "Severity floor; overrides .spa.yml if set."
+    description: "Lowest severity that can block (critical, high, medium, low). Overrides .spa.yml when set."
     required: false
     default: ""
   rollout-mode:
-    description: "shadow | advisory | blocking; overrides .spa.yml if set."
+    description: "shadow (audit only), advisory (posts, never fails), or blocking (posts and gates). Overrides .spa.yml when set."
     required: false
     default: ""
   sonar-report:
@@ -55,6 +55,10 @@ inputs:
 outputs:
   passed:
     description: "'true' if the Policy Engine's decision passed (job exit code 0)."
+  findings-count:
+    description: "Number of visible findings in this run (suppressed findings excluded)."
+  blocking-count:
+    description: "Number of findings that block the merge in `blocking` mode."
 
 runs:
   using: "docker"

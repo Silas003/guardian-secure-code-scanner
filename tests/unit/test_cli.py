@@ -830,3 +830,172 @@ def test_lifecycle_subcommand_errors_without_a_recognized_command(tmp_path, monk
     )
 
     assert exit_code == 2
+
+
+def test_version_flag_prints_the_version(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["spa-agent", "--version"])
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli_module.main()
+
+    assert exc_info.value.code == 0
+    assert "spa-agent 0.1.0" in capsys.readouterr().out
+
+
+class _FakeStdout:
+    def __init__(self, tty: bool):
+        self._tty = tty
+
+    def isatty(self) -> bool:
+        return self._tty
+
+
+def test_resolve_color_detects_a_tty(monkeypatch):
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setattr(cli_module.sys, "stdout", _FakeStdout(True))
+
+    assert cli_module._resolve_color(None) is True
+
+
+def test_resolve_color_is_off_when_stdout_is_not_a_tty(monkeypatch):
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setattr(cli_module.sys, "stdout", _FakeStdout(False))
+
+    assert cli_module._resolve_color(None) is False
+
+
+def test_resolve_color_honors_no_color(monkeypatch):
+    monkeypatch.setenv("NO_COLOR", "1")
+    monkeypatch.setattr(cli_module.sys, "stdout", _FakeStdout(True))
+
+    assert cli_module._resolve_color(None) is False
+
+
+def test_resolve_color_prefers_an_explicit_flag(monkeypatch):
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setattr(cli_module.sys, "stdout", _FakeStdout(True))
+
+    assert cli_module._resolve_color(True) is True
+    assert cli_module._resolve_color(False) is False
+
+
+def test_no_color_flag_strips_ansi_from_piped_output(tmp_path, monkeypatch, capsys):
+    (tmp_path / "requirements.txt").write_text("requests==2.6.0\n")
+    _write_trivy_report(tmp_path / "trivy.json")
+
+    _run_cli(
+        monkeypatch,
+        [
+            "review",
+            "--repo",
+            str(tmp_path),
+            "--mode",
+            "full",
+            "--trivy-report",
+            str(tmp_path / "trivy.json"),
+            "--no-color",
+        ],
+    )
+
+    assert "\033[" not in capsys.readouterr().out
+
+
+def test_format_json_prints_the_machine_readable_report(tmp_path, monkeypatch, capsys):
+    (tmp_path / "requirements.txt").write_text("requests==2.6.0\n")
+    _write_trivy_report(tmp_path / "trivy.json")
+
+    _run_cli(
+        monkeypatch,
+        [
+            "review",
+            "--repo",
+            str(tmp_path),
+            "--mode",
+            "full",
+            "--trivy-report",
+            str(tmp_path / "trivy.json"),
+            "--format",
+            "json",
+        ],
+    )
+
+    out = capsys.readouterr().out
+    assert '"decision"' in out
+    assert '"findings"' in out
+    assert "Security Pipeline Agent" not in out
+
+
+def test_format_text_with_no_color_prints_plain_text(tmp_path, monkeypatch, capsys):
+    (tmp_path / "requirements.txt").write_text("requests==2.6.0\n")
+    _write_trivy_report(tmp_path / "trivy.json")
+
+    _run_cli(
+        monkeypatch,
+        [
+            "review",
+            "--repo",
+            str(tmp_path),
+            "--mode",
+            "full",
+            "--trivy-report",
+            str(tmp_path / "trivy.json"),
+            "--format",
+            "text",
+            "--no-color",
+        ],
+    )
+
+    out = capsys.readouterr().out
+    assert "\033[" not in out
+    assert "Security Pipeline Agent" in out
+
+
+def test_quiet_suppresses_progress_lines(tmp_path, monkeypatch, capsys):
+    (tmp_path / "requirements.txt").write_text("requests==2.6.0\n")
+    _write_trivy_report(tmp_path / "trivy.json")
+
+    _run_cli(
+        monkeypatch,
+        [
+            "review",
+            "--repo",
+            str(tmp_path),
+            "--mode",
+            "full",
+            "--trivy-report",
+            str(tmp_path / "trivy.json"),
+            "--quiet",
+        ],
+    )
+
+    out = capsys.readouterr().out
+    assert "Scanning: Trivy" not in out
+    assert "Security Pipeline Agent" in out
+
+
+def test_review_writes_findings_and_blocking_counts_to_github_output(tmp_path, monkeypatch):
+    output_path = tmp_path / "github-output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output_path))
+    (tmp_path / "requirements.txt").write_text("requests==2.6.0\n")
+    _write_trivy_report(tmp_path / "trivy.json")
+
+    exit_code = _run_cli(
+        monkeypatch,
+        [
+            "review",
+            "--repo",
+            str(tmp_path),
+            "--mode",
+            "full",
+            "--trivy-report",
+            str(tmp_path / "trivy.json"),
+            "--rollout-mode",
+            "blocking",
+        ],
+    )
+
+    assert exit_code == 1
+    output = output_path.read_text()
+    assert "passed=false" in output
+    assert "findings-count=1" in output
+    assert "blocking-count=1" in output
