@@ -5,6 +5,18 @@ description: >
 author: "security-pipeline-agent"
 
 inputs:
+  command:
+    description: "Subcommand to run: 'review' (default) or 'remediate' (write-scoped; DESIGN.md §2.9 -- give it github-remediation-token, never github-token, when set to remediate)."
+    required: false
+    default: "review"
+  branch:
+    description: "remediate only: branch to push the committed fix to."
+    required: false
+    default: ""
+  github-remediation-token:
+    description: "remediate only: write-scoped token (repo contents:write + pull-requests:write). Must be a real PAT/fine-grained token, never the default GITHUB_TOKEN -- GitHub won't let commits pushed with it trigger other workflow runs."
+    required: false
+    default: ""
   mode:
     description: "diff (PR) or full (scheduled/merge-to-main). Auto-detected from the GitHub event if omitted."
     required: false
@@ -57,13 +69,19 @@ runs:
     # `github` -- but a Docker action's container already runs with its
     # working directory set to the checked-out repo, so the CLI's own
     # default (--repo .) already resolves correctly without it.
-    - review
+    #
+    # Only `command` and `--platform` are positional args -- every other
+    # per-subcommand flag (--sarif-out for review, --branch for remediate)
+    # is passed as an SPA_* env var instead, since this static args: list
+    # can't conditionally include a review-only or remediate-only flag
+    # depending on which command actually runs (cli.py's `_env()` is the
+    # single place that reads these back as CLI defaults).
+    - ${{ inputs.command }}
     - --platform
     - github
-    - --sarif-out
-    - ${{ inputs.sarif-out }}
   env:
     GITHUB_TOKEN: ${{ inputs.github-token }}
+    GITHUB_REMEDIATION_TOKEN: ${{ inputs.github-remediation-token }}
     ANTHROPIC_API_KEY: ${{ inputs.anthropic-api-key }}
     DEEPSEEK_API_KEY: ${{ inputs.deepseek-api-key }}
     SPA_MODE: ${{ inputs.mode }}
@@ -71,6 +89,8 @@ runs:
     SPA_ROLLOUT_MODE: ${{ inputs.rollout-mode }}
     SPA_SONAR_REPORT: ${{ inputs.sonar-report }}
     SPA_TRIVY_REPORT: ${{ inputs.trivy-report }}
+    SPA_SARIF_OUT: ${{ inputs.sarif-out }}
+    SPA_BRANCH: ${{ inputs.branch }}
 
 # Example workflow (review job only -- see templates/spa.yml for the full
 # review + remediation pair, and DESIGN.md §7.1 for the credential-split

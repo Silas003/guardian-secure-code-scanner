@@ -100,8 +100,8 @@ def _add_review_parser(subparsers: argparse._SubParsersAction) -> None:
     )
     parser.add_argument(
         "--sarif-out",
-        default=None,
-        help="Optional path to write a SARIF 2.1.0 report",
+        default=_env("SPA_SARIF_OUT"),
+        help="Optional path to write a SARIF 2.1.0 report (default: $SPA_SARIF_OUT)",
     )
     parser.add_argument(
         "--require-evidence",
@@ -147,11 +147,22 @@ def _add_remediate_parser(subparsers: argparse._SubParsersAction) -> None:
     )
     parser.add_argument("--repo", default=".", help="Path to the checked-out repo/branch")
     parser.add_argument("--platform", choices=["github", "gitlab"], required=True)
-    parser.add_argument("--branch", required=True, help="Branch to push the committed fix to")
+    parser.add_argument(
+        "--branch",
+        default=_env("SPA_BRANCH"),
+        help="Branch to push the committed fix to (default: $SPA_BRANCH -- a Docker action's "
+        "args: list is static, so action.yml passes this as an env var instead of a flag; "
+        "validated as required at runtime in _run_remediate, not here, so the error message "
+        "names the right fix instead of argparse's generic 'required' text)",
+    )
 
 
 def _run_remediate(args: argparse.Namespace) -> None:
     from spa.remediation.sha_binding import is_patch_current
+
+    if not args.branch:
+        print("spa-agent: error: --branch (or $SPA_BRANCH) is required for remediate", file=sys.stderr)
+        sys.exit(2)
 
     repo_root = Path(args.repo).resolve()
     if args.platform == "github":
