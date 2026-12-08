@@ -55,6 +55,52 @@ def test_decode_patch_marker_returns_none_without_a_marker():
     assert decode_patch_marker("") is None
 
 
+def _finding_with_fix(suggested_fix: str, **overrides):
+    finding = _finding(**overrides)
+    return finding.model_copy(
+        update={"triage": finding.triage.model_copy(update={"suggested_fix": suggested_fix})}
+    )
+
+
+def test_inline_comment_renders_a_short_suggested_fix_as_a_diff_block():
+    fix = "--- a/api/db.py\n+++ b/api/db.py\n@@ -5,1 +5,1 @@\n-old\n+new\n"
+
+    body = build_inline_comment(_finding_with_fix(fix), "deadbeef")
+
+    assert f"```diff\n{fix}```" in body
+    assert "**🔧 Suggested fix**" in body
+
+
+def test_inline_comment_does_not_collapse_a_short_suggested_fix():
+    body = build_inline_comment(_finding_with_fix("--- a\n+++ b\n@@\n-old\n+new\n"), "deadbeef")
+
+    assert "🔧 Suggested fix (" not in body
+
+
+def test_inline_comment_fences_a_non_diff_fix_as_plain_text():
+    body = build_inline_comment(_finding_with_fix("use parametrized queries"), "deadbeef")
+
+    assert "```text\nuse parametrized queries\n```" in body
+
+
+def test_inline_comment_collapses_a_long_suggested_fix():
+    fix = "\n".join(f"+line {i}" for i in range(40))
+
+    body = build_inline_comment(_finding_with_fix(fix), "deadbeef")
+
+    assert "<details><summary>🔧 Suggested fix (40 lines)</summary>" in body
+    assert "</details>" in body
+    assert f"```text\n{fix}\n```" in body
+
+
+def test_inline_comment_widens_the_fence_when_the_fix_contains_backticks():
+    fix = "--- a\n+++ b\n@@\n-old\n+new ```still code```\n"
+
+    body = build_inline_comment(_finding_with_fix(fix), "deadbeef")
+
+    assert f"````diff\n{fix}````" in body
+
+
 def test_inline_comment_invites_apply_fix_reply_when_a_suggested_fix_exists():
     finding = _finding().model_copy(
         update={"triage": _finding().triage.model_copy(update={"suggested_fix": "use params"})}

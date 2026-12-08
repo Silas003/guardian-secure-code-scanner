@@ -122,19 +122,63 @@ def decode_patch_marker(comment_body: str) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+_SUGGESTED_FIX_COLLAPSE_LINES = 30
+
+
+def _looks_like_unified_diff(text: str) -> bool:
+    """`suggested_fix` is *supposed* to be a `git apply`-able unified diff
+    (triage/prompts.py), but a model occasionally returns prose instead.
+    Only highlight as `diff` when it actually has diff structure, so the
+    fallback prose doesn't render with misleading additions/removals."""
+    diff_lines = text.splitlines()
+    has_hunk = any(line.startswith("@@") for line in diff_lines)
+    has_file_headers = any(line.startswith("--- ") for line in diff_lines) and any(
+        line.startswith("+++ ") for line in diff_lines
+    )
+    return has_hunk or has_file_headers
+
+
+def _suggested_fix_section(suggested_fix: str) -> list[str]:
+    """A fenced code block for the fix instead of loose Markdown: emitted
+    raw, a unified diff's `---`/`+++`/`@@`/`+`/`-` lines get reflowed as
+    prose (and `-` bullets / `---` rules mangle the layout). Long patches
+    are collapsed so one finding can't take over the whole PR thread."""
+    fix = suggested_fix.strip("\n")
+    longest_run = max((len(match) for match in re.findall(r"`+", fix)), default=0)
+    fence = "`" * max(3, longest_run + 1)
+    language = "diff" if _looks_like_unified_diff(fix) else "text"
+    block = f"{fence}{language}\n{fix}\n{fence}"
+
+    line_count = len(fix.splitlines())
+    if line_count <= _SUGGESTED_FIX_COLLAPSE_LINES:
+        return ["**🔧 Suggested fix**", "", block]
+
+    return [
+        f"<details><summary>🔧 Suggested fix ({line_count} lines)</summary>",
+        "",
+        block,
+        "",
+        "</details>",
+    ]
+
+
 def build_inline_comment(finding: Finding, head_sha: str) -> str:
     """Body for a single deduplicated inline comment on the exact flagged
     line (DESIGN.md §2.8)."""
     emoji = SEVERITY_EMOJI.get(finding.severity, "")
     lines = [f"{emoji} **{finding.severity.upper()}** — {finding.message}", ""]
     if finding.triage.rationale:
-        lines.append(f"**Why:** {finding.triage.rationale}")
+        lines.extend([f"**Why:** {finding.triage.rationale}", ""])
     if finding.triage.suggested_fix:
-        lines.append(f"**Suggested fix:** {finding.triage.suggested_fix}")
+        lines.extend(_suggested_fix_section(finding.triage.suggested_fix))
+        lines.append("")
     if finding.triage.evidence:
         lines.append(
-            f"\n<details><summary>Evidence</summary>\n\n```\n{finding.triage.evidence}\n```\n\n</details>"
+            f"<details><summary>Evidence</summary>\n\n```\n{finding.triage.evidence}\n```\n\n</details>"
         )
+        lines.append("")
+    while lines[-1] == "":
+        lines.pop()
     lines.append("\n---")
     cwe_suffix = f" ({cwe_link(finding.cwe)})" if finding.cwe else ""
     lines.append(f"_{finding.scanner}/{finding.rule_id}{cwe_suffix}_")
