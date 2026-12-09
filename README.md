@@ -341,10 +341,11 @@ credentials, policies, or production branch protections.
   fully verified; local checks, SHA binding, credential scope, and parsing are. GitHub may not
   re-run a workflow for a pushed fix when only `GITHUB_TOKEN` was used; `GITHUB_REMEDIATION_TOKEN`
   is required.
-- Live image publish/signing and a signed release tag are not verified. The checked-in `action.yml`
-  currently references a published Docker Hub image (`nck03/guardian-secure-code:latest`), which
-  conflicts with a production preference for a pinned, verified version; re-run verification before
-  changing or relying on the reference.
+- A signed release tag is not verified -- cosign signing was attempted and dropped (self-hosted
+  GitLab isn't a trusted Sigstore/Fulcio OIDC issuer, so keyless signing fails regardless of CI
+  config; see `docs/DISTRIBUTION.md` §6). `action.yml` references a live, auto-published ECR Public
+  image (`public.ecr.aws/d6w1f6r8/guardian/secure-code:latest`) built by `.gitlab-ci.yml` on every
+  push to main, but that's the floating `:latest` tag, not a pinned, verified digest.
 - A real 30–50 historical-PR eval corpus with known outcomes is not shipped; shipped eval cases are
   synthetic stand-ins. Precision/recall targets must be selected and tested for your repo.
 - Production pilots, organizational policy adoption, provider data-handling sign-off, budget caps,
@@ -805,11 +806,11 @@ Not yet verified against real infrastructure:
 
 - **Live remediation accept → commit → re-trigger flow.** The write path, SHA binding, credential
   scope, and `/spa accept` parsing are verified locally; the end-to-end click on a real PR is not.
-- **Live image publish/sign.** No checked-in `.github/workflows/publish-image.yml` is present; live
-  image publishing, cosign/OIDC signing, registry verification, and a signed release tag are not
-  verified. `action.yml` references a published Docker Hub image
-  (`nck03/guardian-secure-code:latest`), not a pinned verified digest/tag; re-run verification before
-  relying on or changing that reference.
+- **Live image publish.** `.gitlab-ci.yml`'s `publish_image` job builds and pushes a real multi-arch
+  image to ECR Public (`public.ecr.aws/d6w1f6r8/guardian/secure-code:latest`) on every push to main,
+  verified against a real run -- but it's the floating `:latest` tag, not a pinned digest, and cosign
+  signing was dropped (self-hosted GitLab isn't a trusted Fulcio OIDC issuer; `docs/DISTRIBUTION.md`
+  §6).
 - **A real 30–50 historical-PR eval corpus.** `tests/eval/historical-prs/` ships synthetic stand-in
   cases; a real corpus needs this org's PR history and known outcomes.
 - **Pilot rollout.** Choosing 2–3 pilot repos and moving them through shadow → advisory → blocking

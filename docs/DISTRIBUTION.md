@@ -227,19 +227,19 @@ own decision, separate from the distribution questions above.
 
 ## 6. 2026-12-08 follow-up: registry pivot, a real SHA-binding bug, and finishing the one-liner
 
-**Public registry: ECR Public blocked, Docker Hub used instead.** ECR Public
-needs two separate IAM permissions just to log in
+**Public registry: ECR Public, now working.** Initially blocked on two
+separate IAM permissions needed just to log in
 (`ecr-public:GetAuthorizationToken` plus the unrelated-namespace
-`sts:GetServiceBearerToken`, the latter requiring a `sts:AWSServiceName`
-condition) on top of the push/read actions themselves — repeated grants
-still left `sts:GetServiceBearerToken` denied after several attempts, with
-no further diagnostic available from this side. Pivoted to Docker Hub
-(`docker.io/nck03/guardian-secure-code`) for the public image instead: a
-single username + access token, no IAM policy surface at all. `action.yml`
-and the reusable workflow (§2.3, now built — see below) point at it.
-`.gitlab-ci.yml` still carries the ECR Public push step, unexercised while
-blocked; worth deciding whether to keep chasing the IAM fix or drop it
-entirely once Docker Hub proves itself as the long-term target.
+`sts:GetServiceBearerToken`, the latter requiring an `sts:AWSServiceName`
+condition) on top of the push/read actions themselves. Docker Hub
+(`docker.io/nck03/guardian-secure-code`) was used as a stopgap public
+target while that was unresolved. Once the IAM policy was corrected,
+ECR Public was confirmed working end to end against a real pipeline run
+(login, multi-arch build, push, pull-back all verified) — it's now the
+canonical public image: `.gitlab-ci.yml`'s `publish_image` job builds and
+pushes it automatically on every push to main, and `action.yml`/the
+reusable workflow both point at `public.ecr.aws/d6w1f6r8/guardian/secure-code`.
+Docker Hub is no longer referenced anywhere in this repo.
 
 **§2.3 (reusable workflow) is now built**, not just recommended:
 `.github/workflows/spa.yml` + `templates/github-workflow.yml`. `action.yml`
@@ -290,14 +290,37 @@ subject (`spa-agent: fix <message>`) instead of the previous opaque
 trailer — the actual audit key `is_remediation_commit` checks — is
 unchanged.
 
+**`publish_image` and the whole pipeline trimmed to what's actually used.**
+Private ECR and the in-CI Trivy scan were dropped once ECR Public (working)
+covered the registry need with no AWS credentials required on the consumer
+side — neither was blocking anything downstream that wasn't already
+covered elsewhere. Cosign signing was attempted and dropped too: confirmed
+via a real run that login and push both succeed, but every sign attempt
+fails with `getting key from Fulcio: ... "error processing the identity
+token"` — Sigstore's public-good Fulcio only trusts a pre-vetted OIDC
+issuer list (GitHub Actions, Google, gitlab.com itself), and a self-managed
+GitLab instance's own issuer was never going to be on it. No CI config
+fixes that; re-add only via a key-based cosign setup (trading the
+no-secret-to-leak property for one that works anywhere) or if this ever
+moves to gitlab.com. Separately, `.gitlab-ci.yml`'s GitLab Auto-DevOps
+template include and its SAST/Secret Detection/Dependency/Container
+Scanning stubs were dropped — none of it was ever actually used, it just
+sat alongside the two jobs this repo's CI actually runs
+(`lint_test`, `publish_image`). The pipeline is now exactly those two jobs,
+confirmed via a real run: `lint_test` gates `publish_image` (no more
+`needs: []` bypassing it), and `publish_image` pushes ECR Public cleanly.
+
+**`tees-hair-website` fully migrated to the reusable workflow and to ECR
+Public.** Its entire workflow file is now the single-job caller shown in
+§2.3; `action.yml`'s `image:` points at ECR Public, not Docker Hub — Docker
+Hub is no longer referenced anywhere in this repo.
+
 ## 7. Open items
 
 - [ ] Decide on the pip-installable CLI (§2.2).
 - [ ] Decide whether to pursue regenerate-at-accept remediation (§5).
-- [x] Build the reusable workflow (§2.3) — done, §6. Migrating
-      `tees-hair-website` onto it (vs. its current direct `action.yml`
-      one-liners) is still pending.
-- [ ] Decide whether to keep fixing ECR Public's IAM issue or commit to
-      Docker Hub as the real public registry (§6) — currently a manual
-      local `docker buildx push`, not wired into `.gitlab-ci.yml`.
+- [x] Build the reusable workflow (§2.3) and migrate `tees-hair-website` to
+      it — done, §6.
+- [x] ECR Public — working, canonical, wired into `.gitlab-ci.yml` and
+      `action.yml` — done, §6.
 - [ ] GitHub App: revisit only if/when operating a hosted service is on the table.
