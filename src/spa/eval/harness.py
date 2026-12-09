@@ -30,8 +30,8 @@ def run_harness(client: LLMReviewClient, skills_dir: Path, cases_dir: Path) -> E
     """Runs every case in `cases_dir` through the real skill-based reviewer
     (a real LLM call per case -- this is the "small, explicitly-marked slow
     suite" the testing strategy keeps off the default pytest run) and
-    aggregates precision/recall/noise/cost/latency/injection-resistance
-    (IMPLEMENTATION_PLAN.md Phase 7)."""
+    aggregates precision/recall/noise, token totals, p95 latency, injection
+    resistance, and case count (IMPLEMENTATION_PLAN.md Phase 7)."""
     cases = load_cases(cases_dir)
     results = [run_case(client, skills_dir, case) for case in cases]
     return aggregate(results)

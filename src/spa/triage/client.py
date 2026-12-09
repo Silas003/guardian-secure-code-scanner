@@ -76,9 +76,12 @@ class AnthropicClient:
     """Thin wrapper around the Anthropic Messages API for skill-based review
     (DESIGN.md §2.4/§2.3). Treats all repo content as untrusted data (§8)."""
 
-    def __init__(self, model: str = DEFAULT_MODEL):
+    def __init__(self, model: str = DEFAULT_MODEL, api_key: str | None = None):
+        key = api_key or os.environ.get("LLM_API_KEY")
+        if not key:
+            raise RuntimeError("LLM_API_KEY is not set.")
         self.model = model
-        self._client = anthropic.Anthropic()
+        self._client = anthropic.Anthropic(api_key=key)
 
     def run_skill_review(
         self, system_prompt: str, user_prompt: str, skill_names: list[str]
@@ -99,15 +102,7 @@ class AnthropicClient:
                 messages=[{"role": "user", "content": user_prompt}],
             )
         except anthropic.AuthenticationError as exc:
-            raise RuntimeError(
-                "Anthropic authentication failed. Set ANTHROPIC_API_KEY, or run `ant auth login`."
-            ) from exc
-        except TypeError as exc:
-            if "resolve authentication method" in str(exc):
-                raise RuntimeError(
-                    "No Anthropic credentials found. Set ANTHROPIC_API_KEY, or `ant auth login`."
-                ) from exc
-            raise
+            raise RuntimeError("Anthropic authentication failed. Check LLM_API_KEY.") from exc
         if response.stop_reason == "refusal":
             return SkillReviewResult(findings=[], input_tokens=0, output_tokens=0)
         text = next(b.text for b in response.content if b.type == "text")
@@ -127,9 +122,7 @@ class AnthropicClient:
                 messages=[{"role": "user", "content": user_prompt}],
             )
         except anthropic.AuthenticationError as exc:
-            raise RuntimeError(
-                "Anthropic authentication failed. Set ANTHROPIC_API_KEY, or run `ant auth login`."
-            ) from exc
+            raise RuntimeError("Anthropic authentication failed. Check LLM_API_KEY.") from exc
         if response.stop_reason == "refusal":
             return ""
         return next((b.text for b in response.content if b.type == "text"), "")

@@ -31,11 +31,8 @@ on:
         type: string
         default: "trivy-report"
     secrets:
-      ANTHROPIC_API_KEY:
-        description: "Consumer-owned LLM reviewer key (or supply DEEPSEEK_API_KEY instead)."
-        required: false
-      DEEPSEEK_API_KEY:
-        description: "Alternative consumer-owned LLM provider key."
+      LLM_API_KEY:
+        description: "Consumer-owned LLM provider API key (Anthropic or DeepSeek; provider inferred)."
         required: false
       GITHUB_REMEDIATION_TOKEN:
         description: "Consumer-owned, write-scoped PAT (contents:write + pull-requests:write). Required only for Accept/remediate; never the review job's GITHUB_TOKEN."
@@ -72,8 +69,7 @@ jobs:
         with:
           command: review
           trivy-report: ${{ steps.trivy-report.outputs.path }}
-          anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
-          deepseek-api-key: ${{ secrets.DEEPSEEK_API_KEY }}
+          llm-api-key: ${{ secrets.LLM_API_KEY }}
 
   # The one write-scoped job. Everything below is a single `uses:` step.
   ai-security-remediate:

@@ -16,7 +16,8 @@
 # mapping below forwards these; it does not create them. Each consumer owns
 # and pays for its own values:
 #
-#   ANTHROPIC_API_KEY         LLM reviewer key (or DEEPSEEK_API_KEY).
+#   LLM_API_KEY               LLM provider API key. Anthropic (sk-ant-...)
+#                             or DeepSeek (sk-...); provider inferred.
 #   GITHUB_REMEDIATION_TOKEN  A separate PAT/fine-grained token with
 #                             contents:write + pull-requests:write, for the
 #                             Accept/remediate job. Must NOT be the default
@@ -55,10 +56,10 @@ jobs:
     #   - the action step for review, remediate, or lifecycle
     #   - every job-level `if:` and permissions block
     uses: <owner>/security-pipeline-agent/.github/workflows/spa.yml@main
-    # Explicit forwarding: only these three secrets reach the called
-    # workflow, and the list doubles as documentation of what to create.
+    #
+    # Explicit forwarding: only these secrets reach the called workflow,
+    # and the list doubles as documentation of what to create.
     # `secrets: inherit` also works, but forwards every caller secret.
     secrets:
-      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-      DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+      LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
       GITHUB_REMEDIATION_TOKEN: ${{ secrets.GITHUB_REMEDIATION_TOKEN }}

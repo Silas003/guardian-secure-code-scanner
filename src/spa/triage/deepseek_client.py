@@ -64,12 +64,12 @@ class DeepSeekClient:
     """DeepSeek implementation of the LLMReviewClient interface (types.py),
     using DeepSeek's OpenAI-compatible chat completions endpoint."""
 
-    def __init__(self, model: str = DEFAULT_DEEPSEEK_MODEL):
-        api_key = os.environ.get("DEEPSEEK_API_KEY")
-        if not api_key:
-            raise RuntimeError("DEEPSEEK_API_KEY is not set.")
+    def __init__(self, model: str = DEFAULT_DEEPSEEK_MODEL, api_key: str | None = None):
+        key = api_key or os.environ.get("LLM_API_KEY")
+        if not key:
+            raise RuntimeError("LLM_API_KEY is not set.")
         self.model = model
-        self._client = openai.OpenAI(api_key=api_key, base_url=DEEPSEEK_BASE_URL)
+        self._client = openai.OpenAI(api_key=key, base_url=DEEPSEEK_BASE_URL)
 
     def run_skill_review(
         self, system_prompt: str, user_prompt: str, skill_names: list[str]
@@ -88,7 +88,7 @@ class DeepSeekClient:
                 ],
             )
         except openai.AuthenticationError as exc:
-            raise RuntimeError("DeepSeek authentication failed. Check DEEPSEEK_API_KEY.") from exc
+            raise RuntimeError("DeepSeek authentication failed. Check LLM_API_KEY.") from exc
         except openai.APIError as exc:
             raise RuntimeError(f"DeepSeek API call failed: {exc}") from exc
 
@@ -121,7 +121,7 @@ class DeepSeekClient:
                 ],
             )
         except openai.AuthenticationError as exc:
-            raise RuntimeError("DeepSeek authentication failed. Check DEEPSEEK_API_KEY.") from exc
+            raise RuntimeError("DeepSeek authentication failed. Check LLM_API_KEY.") from exc
         except openai.APIError as exc:
             raise RuntimeError(f"DeepSeek API call failed: {exc}") from exc
         return _strip_markdown_fence(response.choices[0].message.content or "")

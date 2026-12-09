@@ -41,11 +41,8 @@ inputs:
     description: "Path to write the SARIF report consumed by this action's own code-scanning upload."
     required: false
     default: "spa-results.sarif.json"
-  anthropic-api-key:
-    description: "Anthropic API key for the skill-based LLM reviewer."
-    required: false
-  deepseek-api-key:
-    description: "Alternative LLM provider API key (see SPA_LLM_PROVIDER)."
+  llm-api-key:
+    description: "LLM provider API key used for the skill-based review. Anthropic or DeepSeek; the provider is inferred from the key."
     required: false
   github-token:
     description: "Token for posting comments/uploading SARIF. Defaults to the job's GITHUB_TOKEN."
@@ -88,8 +85,7 @@ runs:
   env:
     GITHUB_TOKEN: ${{ inputs.github-token }}
     GITHUB_REMEDIATION_TOKEN: ${{ inputs.github-remediation-token }}
-    ANTHROPIC_API_KEY: ${{ inputs.anthropic-api-key }}
-    DEEPSEEK_API_KEY: ${{ inputs.deepseek-api-key }}
+    LLM_API_KEY: ${{ inputs.llm-api-key }}
     SPA_MODE: ${{ inputs.mode }}
     SPA_FAIL_ON: ${{ inputs.fail-on }}
     SPA_ROLLOUT_MODE: ${{ inputs.rollout-mode }}
@@ -121,7 +117,7 @@ runs:
 #       - uses: org/security-pipeline-agent@v1
 #         with:
 #           trivy-report: trivy-report.json
-#           anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+#           llm-api-key: ${{ secrets.LLM_API_KEY }}
 #
 #   ai-security-accept:
 #     # Two distinct trigger shapes feed the same Accept flow: a typed

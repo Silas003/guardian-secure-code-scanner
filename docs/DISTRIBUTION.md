@@ -62,7 +62,7 @@ workflow step becomes:
 ```yaml
 - uses: Silas003/security-pipeline-agent@v1
   with:
-    anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+    llm-api-key: ${{ secrets.LLM_API_KEY }}
 ```
 
 No AWS credentials, no registry login, no manual `docker run`. This fixes the

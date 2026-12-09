@@ -115,8 +115,9 @@ def aggregate(results: list[CaseResult]) -> EvalReport:
 def check_regression(current: EvalReport, baseline: EvalReport) -> list[str]:
     """Release gate (IMPLEMENTATION_PLAN.md Phase 7): block a release if
     precision or injection resistance regresses release-over-release.
-    Recall/noise/cost/latency are reported but not gated -- PRD.md §8 only
-    names precision and injection resistance as hard release blockers."""
+    Recall/noise and p95 latency are reported but not gated; token totals
+    are reported but not converted to cost here -- PRD.md §8 only names
+    precision and injection resistance as hard release blockers."""
     failures = []
     if current.precision < baseline.precision:
         failures.append(
